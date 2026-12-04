@@ -4894,7 +4894,8 @@ mod tests {
             game_ticks(&all, || [&alice, &bob, &carol].iter().all(|n| game_of(n, &id).is_some_and(|v| v.room.moves.len() == i + 1))).await;
         }
         let v = game_of(&carol, &id).unwrap();
-        assert_eq!(v.info["balls"][1]["strokes"], 1);
+        // Delikler oda kimliğinden rastgele seçilir: vuruş suya düşerse ceza vuruşuyla 2 sayılır.
+        assert!(matches!(v.info["balls"][1]["strokes"].as_u64(), Some(1 | 2)), "{}", v.info["balls"][1]);
         assert_eq!(v.info["lastShot"]["seat"], 2);
         assert!(!v.info["lastShot"]["path"].as_array().unwrap().is_empty());
 
