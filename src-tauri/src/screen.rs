@@ -525,6 +525,7 @@ mod tests {
     /// Gerçek ekranı yakalar (yalnızca masaüstü oturumunda anlamlı): `cargo test -- --ignored capture`
     #[test]
     #[ignore]
+    #[cfg(not(target_os = "linux"))]
     fn capture_primary_screen() {
         let m = primary_monitor().unwrap();
         let t = Instant::now();

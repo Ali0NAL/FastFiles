@@ -3602,6 +3602,8 @@ mod tests {
         }
     }
 
+    // Güncelleme paketi Windows kurulum dosyasıdır; diğer sistemlerde bekleyen güncelleme olmaz.
+    #[cfg(windows)]
     #[tokio::test]
     async fn update_spreads_over_network_and_rejects_forgeries() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3653,6 +3655,7 @@ mod tests {
         let _ = std::fs::remove_file(setup);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn update_inbox_imports_signed_and_drops_forged() {
         let tmp = tempfile::tempdir().unwrap();
