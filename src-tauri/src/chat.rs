@@ -58,6 +58,54 @@ pub struct ChatMessage {
     /// Grupta bu cihazdan (adıyla ya da @herkes ile) bahsedildi.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mention: bool,
+    /// Sohbette sabitlendi (sohbetteki herkes sabitleyip kaldırabilir; olay herkese gider).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Sabitleyen kişinin adı.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_by: Option<String>,
+}
+
+/// Bir sohbette en fazla bu kadar sabitlenmiş mesaj olur.
+pub const MAX_PINNED: usize = 10;
+
+/// Tüm sohbetlerde arama sonucu.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    /// Sohbet anahtarı (parmak izi ya da "g:<id>").
+    pub key: String,
+    pub name: String,
+    pub group: bool,
+    pub id: String,
+    /// Eşleşmenin çevresinden kısa bir parça.
+    pub snippet: String,
+    pub at: u64,
+    pub outgoing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    pub file: bool,
+}
+
+/// `text` içinde `needle_lower` geçen yerin çevresinden en fazla ~`max` karakterlik parça.
+fn snippet_around(text: &str, needle_lower: &str, max: usize) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let lower: Vec<char> = text.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect();
+    let needle: Vec<char> = needle_lower.chars().collect();
+    if needle.is_empty() || needle.len() > lower.len() {
+        return None;
+    }
+    let pos = (0..=lower.len() - needle.len()).find(|&i| lower[i..i + needle.len()] == needle[..])?;
+    let start = pos.saturating_sub(max / 3);
+    let end = (start + max).min(chars.len());
+    let mut s: String = chars[start..end].iter().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    if start > 0 {
+        s.insert(0, '…');
+    }
+    if end < chars.len() {
+        s.push('…');
+    }
+    Some(s)
 }
 
 /// Yanıtlanan mesajın kısa özeti (alıntı satırında gösterilir).
@@ -95,6 +143,12 @@ pub enum ChatEventKind {
     Nudge,
     /// Animasyonlu gönderi (hediye, kalp, kurşun): karşının tüm ekranında oynar.
     Effect { effect: String },
+    /// Sanal ofiste "koltuğunu bana bırakır mısın?" isteği (hedefin oturduğu koltuk numarası).
+    SeatRequest { seat: u8 },
+    /// Koltuk isteğine yanıt: kabul (ok) ise istek sahibi o koltuğa oturur.
+    SeatReply { seat: u8, ok: bool },
+    /// Mesajı sohbette sabitle (on) ya da sabitlemeyi kaldır. Sohbetteki herkes yapabilir.
+    Pin { id: String, on: bool },
 }
 
 /// Kabul edilen ekran animasyonları.
@@ -507,6 +561,52 @@ impl ChatStore {
         self.save();
     }
 
+    /// Tüm sohbetlerde (gizlenmiş olanlar hariç) metin ve dosya adlarında arar; en yeniler önce.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+        let q: String = query.trim().chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect();
+        if q.chars().count() < 2 {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for c in self.convs.values().filter(|c| !c.hidden) {
+            for m in c.messages.iter().filter(|m| !m.system && !m.deleted) {
+                let (hay, file) = match &m.file {
+                    Some(f) => (f.title.as_str(), true),
+                    None => (m.text.as_str(), false),
+                };
+                let Some(snippet) = snippet_around(hay, &q, 110) else { continue };
+                hits.push(SearchHit {
+                    key: c.fingerprint.clone(),
+                    name: c.name.clone(),
+                    group: c.group.is_some(),
+                    id: m.id.clone(),
+                    snippet,
+                    at: m.at,
+                    outgoing: m.outgoing,
+                    sender_name: m.sender_name.clone(),
+                    file,
+                });
+            }
+        }
+        hits.sort_by(|a, b| b.at.cmp(&a.at));
+        hits.truncate(limit);
+        hits
+    }
+
+    /// Gizlenmemiş sohbetlerdeki her gerçek metin mesajı (sistem, silinmiş ve dosya mesajları hariç).
+    pub fn for_each_message<'a>(&'a self, mut f: impl FnMut(&'a Conversation, &'a ChatMessage)) {
+        for c in self.convs.values().filter(|c| !c.hidden) {
+            for m in c.messages.iter().filter(|m| !m.system && !m.deleted && m.file.is_none()) {
+                f(c, m);
+            }
+        }
+    }
+
+    /// Sohbetteki sabitlenmiş mesaj sayısı.
+    pub fn pinned_count(&self, key: &str) -> usize {
+        self.convs.get(key).map_or(0, |c| c.messages.iter().filter(|m| m.pinned).count())
+    }
+
     pub fn summaries(&self) -> Vec<ConversationSummary> {
         let mut list: Vec<ConversationSummary> = self.convs.values().filter(|c| !c.hidden).map(Self::summarize).collect();
         list.sort_by(|a, b| {
@@ -514,5 +614,36 @@ impl ChatStore {
             at(b).cmp(&at(a))
         });
         list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snippet_finds_case_insensitive_and_trims() {
+        assert_eq!(snippet_around("Toplantı linki burada", "linki", 50).as_deref(), Some("Toplantı linki burada"));
+        assert_eq!(snippet_around("ZOOM linki", "zoom", 50).as_deref(), Some("ZOOM linki"));
+        assert!(snippet_around("merhaba", "yok", 50).is_none());
+        assert!(snippet_around("ab", "abc", 50).is_none());
+        let long = format!("{} hedef {}", "a ".repeat(100), "b ".repeat(100));
+        let s = snippet_around(&long, "hedef", 30).unwrap();
+        assert!(s.starts_with('…') && s.ends_with('…') && s.contains("hedef"));
+    }
+
+    #[test]
+    fn search_skips_deleted_system_and_hidden() {
+        let dir = std::env::temp_dir().join(format!("ff-search-{}", std::process::id()));
+        let mut store = ChatStore::load(&dir.join("chats.json"));
+        let msg = |id: &str, text: &str| ChatMessage { id: id.into(), text: text.into(), at: 1, ..Default::default() };
+        store.push("a", "Ali", msg("1", "Toplantı linki: zoom"));
+        store.push("a", "Ali", ChatMessage { deleted: true, ..msg("2", "zoom silindi") });
+        store.push("a", "Ali", ChatMessage { system: true, ..msg("3", "zoom sistem") });
+        let hits = store.search("ZOOM", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "1");
+        assert!(store.search("z", 10).is_empty(), "tek harfle arama yapılmaz");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

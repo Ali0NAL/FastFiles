@@ -50,6 +50,11 @@ jobs:
           workspaces: src-tauri
           cache-on-failure: true
 
+      # Derlemeden önce birim testleri: bir test kırılırsa kurulum dosyası üretilmez.
+      - name: Testler (cargo test)
+        working-directory: src-tauri
+        run: cargo test --locked
+
       - name: Tauri CLI kur
         run: cargo install tauri-cli --version "^2" --locked
 

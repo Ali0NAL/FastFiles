@@ -18,6 +18,12 @@ pub enum ClipContent {
     Text(String),
 }
 
+/// Panoya metin yazar (telefondan gelen bağlantı/yazı buraya kopyalanır).
+pub fn set_text(text: &str) -> Result<(), String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| format!("Panoya erişilemedi: {e}"))?;
+    cb.set_text(text.to_string()).map_err(|e| e.to_string())
+}
+
 /// Panoyu okur. Öncelik: kopyalanan dosyalar > görüntü > metin.
 /// `stamp`: dosya adında kullanılacak yerel tarih-saat (arayüzden gelir, ör. "2026-11-05 14.32.10").
 pub fn read(dir: &Path, stamp: &str) -> Result<ClipContent, String> {

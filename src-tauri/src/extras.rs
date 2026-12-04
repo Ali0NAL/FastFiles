@@ -37,6 +37,8 @@ pub struct State {
     status: Mutex<String>,
     nudge_sent: Mutex<HashMap<String, Instant>>,
     nudge_seen: Mutex<HashMap<String, Instant>>,
+    /// Koltuk isteği için cihaz başına son gönderim (spam koruması).
+    seat_sent: Mutex<HashMap<String, Instant>>,
     effect_sent: Mutex<HashMap<String, Instant>>,
     effect_seen: Mutex<HashMap<String, Instant>>,
     event_rate: Mutex<HashMap<String, VecDeque<Instant>>>,
@@ -269,6 +271,45 @@ impl Node {
         Ok(m)
     }
 
+    /// Sabitleme durumunu uygular (yerel ya da ağdan). Sabitlenebilecek mesaj: sistem satırı
+    /// olmayan, silinmemiş her mesaj (dosya balonları dahil). Sınır aşılırsa uygulanmaz.
+    fn apply_pin(&self, key: &str, id: &str, on: bool, by: &str) -> Result<ChatMessage, String> {
+        let current = self.chats.lock().unwrap().get(key, id).ok_or("Mesaj bulunamadı")?;
+        if current.system || current.deleted {
+            return Err("Bu mesaj sabitlenemez".into());
+        }
+        if current.pinned == on {
+            return Ok(current);
+        }
+        if on && self.chats.lock().unwrap().pinned_count(key) >= crate::chat::MAX_PINNED {
+            return Err(format!("Bir sohbette en fazla {} mesaj sabitlenebilir", crate::chat::MAX_PINNED));
+        }
+        let m = self
+            .chats
+            .lock()
+            .unwrap()
+            .update_message(key, id, |m| {
+                m.pinned = on;
+                m.pinned_by = on.then(|| by.to_string());
+            })
+            .ok_or("Mesaj bulunamadı")?;
+        self.emit_updated(key, &m);
+        Ok(m)
+    }
+
+    /// Tüm sohbetlerde arama (metin ve dosya adları), en yeniler önce.
+    pub fn chat_search(&self, query: &str) -> Vec<crate::chat::SearchHit> {
+        self.chats.lock().unwrap().search(query, 80)
+    }
+
+    /// Mesajı sohbette sabitler / sabitlemeyi kaldırır; sohbetteki çevrimiçi kişilere de gider.
+    pub fn chat_pin(self: &Arc<Self>, key: &str, id: &str, on: bool) -> Result<ChatMessage, String> {
+        let me = self.settings.lock().unwrap().device_name.clone();
+        let m = self.apply_pin(key, id, on, &me)?;
+        self.broadcast_event(key, ChatEventKind::Pin { id: id.to_string(), on })?;
+        Ok(m)
+    }
+
     fn own_text_message(&self, key: &str, id: &str) -> Result<ChatMessage, String> {
         let m = self.chats.lock().unwrap().get(key, id).ok_or("Mesaj bulunamadı")?;
         if !m.outgoing || m.system || m.file.is_some() {
@@ -321,6 +362,8 @@ impl Node {
                 m.deleted = true;
                 m.reactions.clear();
                 m.reply = None;
+                m.pinned = false;
+                m.pinned_by = None;
                 // Henüz ulaşmamış alıcılara artık gönderilmez.
                 m.pending.clear();
                 crate::chat::settle(m);
@@ -349,6 +392,38 @@ impl Node {
         }
         self.push_note(fp, &peer.name, format!("👋 {} kişisini dürttünüz", peer.name));
         self.broadcast_event(fp, ChatEventKind::Nudge)?;
+        Ok(())
+    }
+
+    /// Sanal ofiste bir kişiye "oturduğun koltuğu bana bırakır mısın?" isteği gönderir.
+    pub fn seat_request(self: &Arc<Self>, fp: &str, seat: u8) -> Result<(), String> {
+        if self.group_of(fp).is_some() {
+            return Err("Grup için koltuk isteği olmaz".into());
+        }
+        if seat == 0 || seat > crate::protocol::MAX_SEAT {
+            return Err("Geçersiz koltuk".into());
+        }
+        let peer = self.peers().into_iter().find(|p| p.fingerprint == fp).ok_or("Kişi çevrimdışı")?;
+        if peer.blocked {
+            return Err("Bu cihazı engellediniz".into());
+        }
+        {
+            let mut sent = self.extras.seat_sent.lock().unwrap();
+            if sent.get(fp).is_some_and(|t| t.elapsed() < NUDGE_GAP) {
+                return Err("Az önce istediniz, biraz bekleyin".into());
+            }
+            sent.insert(fp.to_string(), Instant::now());
+        }
+        self.broadcast_event(fp, ChatEventKind::SeatRequest { seat })?;
+        Ok(())
+    }
+
+    /// Koltuk isteğine yanıt verir (kabul/ret). Kabulde istek sahibi o koltuğa oturur.
+    pub fn seat_reply(self: &Arc<Self>, fp: &str, seat: u8, ok: bool) -> Result<(), String> {
+        if !valid_fingerprint(fp) || self.group_of(fp).is_some() {
+            return Err("Geçersiz kişi".into());
+        }
+        self.broadcast_event(fp, ChatEventKind::SeatReply { seat, ok })?;
         Ok(())
     }
 
@@ -457,6 +532,8 @@ impl Node {
                     m.reactions.clear();
                     m.reply = None;
                     m.mention = false;
+                    m.pinned = false;
+                    m.pinned_by = None;
                 });
                 if let Some(u) = updated {
                     self.emit_updated(&key, &u);
@@ -503,6 +580,29 @@ impl Node {
                     "effect",
                     json!({ "key": key, "fingerprint": fp, "name": name, "effect": effect, "group": group_id.is_some() }),
                 );
+            }
+            ChatEventKind::Pin { id, on } => {
+                // Sohbetteki herkes sabitleyebilir; kimin sabitlediği sertifikadan gelen addır.
+                if valid_message_id(&id) {
+                    let name = sanitize_name(&device.name);
+                    let _ = self.apply_pin(&key, &id, on, &name);
+                }
+            }
+            ChatEventKind::SeatRequest { seat } => {
+                // Yalnızca birebir; geçerli koltuk numarası. Arayüz onay/ret penceresi gösterir.
+                if group_id.is_some() || seat == 0 || seat > crate::protocol::MAX_SEAT {
+                    return;
+                }
+                let name = sanitize_name(&device.name);
+                self.upsert_peer(device.clone(), ip, None);
+                self.emit("seat-request", json!({ "fingerprint": fp, "name": name, "seat": seat }));
+            }
+            ChatEventKind::SeatReply { seat, ok } => {
+                if group_id.is_some() || seat == 0 || seat > crate::protocol::MAX_SEAT {
+                    return;
+                }
+                let name = sanitize_name(&device.name);
+                self.emit("seat-reply", json!({ "fingerprint": fp, "name": name, "seat": seat, "ok": ok }));
             }
         }
     }

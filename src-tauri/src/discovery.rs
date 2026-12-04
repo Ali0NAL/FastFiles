@@ -174,6 +174,7 @@ pub async fn run(node: Arc<Node>) {
         node.check_for_updates();
         node.flush_outbox();
         node.flush_polls();
+        node.flush_feedback();
         node.flush_games();
         node.watch_tick();
         node.check_avatars();

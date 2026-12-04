@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay",
+  "description": "Ekran çizim katmanı ve kenar bırakma alanı (yalnızca olay dinleme ve uygulama komutları)",
+  "windows": ["ink", "dock"],
+  "permissions": [
+    "core:default"
+  ]
+}

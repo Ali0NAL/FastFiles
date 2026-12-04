@@ -19,6 +19,9 @@ const IDLE_STOP: Duration = Duration::from_secs(30 * 60);
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_UPLOAD: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_OFFERED: usize = 200;
+/// Telefondan gelen metnin en büyük boyutu (bağlantı/not için fazlasıyla yeter).
+const MAX_TEXT_BYTES: u64 = 64 * 1024;
+const MAX_TEXT_CHARS: usize = 16 * 1024;
 
 struct Session {
     url: String,
@@ -348,6 +351,35 @@ impl Node {
                 let _ = s.flush().await;
                 self.emit("phone", json!({ "kind": "downloaded", "name": name }));
             }
+            ("PUT" | "POST", "/text") => {
+                // Telefondan gelen yazı/bağlantı: panoya kopyalanır (bilgisayarda Ctrl+V ile
+                // yapıştırılır) ve "Telefon" penceresinde gösterilir.
+                if req.content_length == 0 || req.content_length > MAX_TEXT_BYTES {
+                    respond(&mut s, "400 Bad Request", "text/plain; charset=utf-8", b"Gecersiz boyut").await;
+                    return Ok(());
+                }
+                let want = req.content_length as usize;
+                let mut body: Vec<u8> = rest.iter().copied().take(want).collect();
+                let mut buf = [0u8; 8192];
+                while body.len() < want {
+                    match timeout(Duration::from_secs(20), s.read(&mut buf)).await {
+                        Ok(Ok(n)) if n > 0 => body.extend_from_slice(&buf[..(want - body.len()).min(n)]),
+                        _ => break,
+                    }
+                }
+                let text = sanitize_text(&String::from_utf8_lossy(&body), MAX_TEXT_CHARS);
+                if text.trim().is_empty() {
+                    respond(&mut s, "400 Bad Request", "text/plain; charset=utf-8", b"Bos").await;
+                    return Ok(());
+                }
+                // Panoya yaz (bloklayan iş; ayrı iş parçacığında).
+                let t = text.clone();
+                let _ = tokio::task::spawn_blocking(move || crate::clipboard::set_text(&t)).await;
+                respond(&mut s, "200 OK", "application/json", b"{\"ok\":true}").await;
+                let preview: String = text.chars().take(80).collect();
+                self.emit("phone", json!({ "kind": "text", "text": text }));
+                self.notify_to("Telefondan metin geldi", &preview, json!({ "view": "phone" }));
+            }
             ("PUT" | "POST", "/up") => {
                 let name = safe_file_name(req.query.get("name").map(String::as_str).unwrap_or("dosya"));
                 if req.content_length == 0 || req.content_length > MAX_UPLOAD {
@@ -453,6 +485,12 @@ main{padding:10px 18px calc(44px + env(safe-area-inset-bottom));display:grid;gap
 .pick svg{width:30px;height:30px;stroke:var(--a);fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .pick .sub{font-size:12.5px;font-weight:400;color:var(--m)}
 .pick input{display:none}
+#txt{width:100%;box-sizing:border-box;font:inherit;color:var(--t);background:var(--bg);border:1px solid var(--bs);border-radius:12px;padding:12px 14px;resize:vertical;min-height:84px;outline:none;line-height:1.5}
+#txt:focus{border-color:var(--a);box-shadow:0 0 0 3px color-mix(in srgb,var(--a) 18%,transparent)}
+.txtbtn{margin-top:10px;width:100%;font:inherit;font-weight:600;font-size:15px;color:var(--ink);background:var(--a);border:0;border-radius:11px;padding:12px;cursor:pointer;box-shadow:inset 0 1px 0 rgba(255,255,255,.16)}
+.txtbtn:active{filter:brightness(1.06)}.txtbtn:disabled{opacity:.45}
+.txtbtn.sent{background:var(--ok)}
+.txtnote{margin-top:10px;font-size:12.5px;color:var(--m);line-height:1.5}.txtnote b{color:var(--t);font-weight:600}
 .row{display:flex;align-items:center;gap:12px;padding:12px 0;border-top:1px solid var(--b);min-width:0}
 .row:first-child{border-top:0}
 .ic{width:34px;height:34px;flex-shrink:0;border-radius:9px;background:var(--s2);display:grid;place-items:center;color:var(--a)}
@@ -475,7 +513,12 @@ a.dl svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:2;str
 <div style="min-width:0"><h1>{{NAME}}</h1><small>FastFiles · aynı Wi-Fi ağı</small></div>
 </header>
 <main>
-<section class="card"><h2>Bilgisayara gönder</h2>
+<section class="card"><h2>Yazı / bağlantı gönder</h2>
+<textarea id="txt" rows="3" placeholder="Bağlantı ya da yazı yapıştırın (ör. toplantı linki)"></textarea>
+<button id="txtgo" class="txtbtn" disabled>Bilgisayara gönder</button>
+<div class="txtnote">Gönderilen yazı bilgisayarda <b>panoya kopyalanır</b>; orada Ctrl+V ile yapıştırabilirsiniz.</div>
+</section>
+<section class="card"><h2>Dosya gönder</h2>
 <label class="pick" id="pick">
 <svg viewBox="0 0 24 24"><path d="M12 15V4m0 0-4 4m4-4 4 4M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/></svg>
 <span>Fotoğraf, video ya da dosya seç</span>
@@ -501,6 +544,13 @@ x.upload.onprogress=p=>{if(p.lengthComputable)row.querySelector('i').style.width
 x.onload=()=>{row.querySelector('.bar').style.display='none';row.querySelector('.sz').innerHTML=x.status==200?'<span class="ok">✓ Gönderildi</span>':'<span class="bad">Hata</span>';done()};
 x.onerror=()=>{row.querySelector('.bar').style.display='none';row.querySelector('.sz').innerHTML='<span class="bad">Bağlantı koptu</span>';done()};x.send(file)}))}
 $('#f').onchange=e=>{for(const file of e.target.files)send(file);e.target.value=''};
+const txt=$('#txt'),txtgo=$('#txtgo');
+txt.addEventListener('input',()=>{txtgo.disabled=!txt.value.trim();txtgo.classList.remove('sent');txtgo.textContent='Bilgisayara gönder'});
+txtgo.onclick=async()=>{const v=txt.value.trim();if(!v)return;txtgo.disabled=true;txtgo.textContent='Gönderiliyor…';
+try{const r=await fetch(base+'/text',{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:v});
+if(r.ok){txtgo.textContent='✓ Gönderildi · panoya kopyalandı';txtgo.classList.add('sent');txt.value=''}
+else{txtgo.textContent='Hata, tekrar deneyin';txtgo.disabled=false}}
+catch(e){txtgo.textContent='Bağlantı koptu';txtgo.disabled=false}};
 const pick=$('#pick');
 ['dragenter','dragover'].forEach(ev=>pick.addEventListener(ev,e=>{e.preventDefault();pick.classList.add('drag')}));
 ['dragleave','drop'].forEach(ev=>pick.addEventListener(ev,e=>{e.preventDefault();pick.classList.remove('drag')}));

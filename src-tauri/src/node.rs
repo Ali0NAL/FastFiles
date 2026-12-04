@@ -11,6 +11,10 @@ mod avatar;
 pub mod share;
 #[path = "poll.rs"]
 pub mod poll;
+#[path = "feedback.rs"]
+pub mod feedback;
+#[path = "stats.rs"]
+pub mod stats;
 #[path = "game.rs"]
 pub mod game;
 #[path = "extras.rs"]
@@ -177,6 +181,9 @@ pub struct Transfer {
     last_emit: Option<Instant>,
     #[serde(skip)]
     sample: Option<(Instant, u64)>,
+    /// İlk baytın geldiği an ve o andaki ilerleme (özetteki ortalama hız için).
+    #[serde(skip)]
+    started: Option<(Instant, u64)>,
 }
 
 impl Transfer {
@@ -212,6 +219,7 @@ impl Transfer {
             group_id: None,
             last_emit: None,
             sample: None,
+            started: None,
         }
     }
 
@@ -304,6 +312,10 @@ pub struct Node {
     unlock_attempts: Mutex<HashMap<String, VecDeque<Instant>>>,
     polls: Mutex<HashMap<String, poll::PollState>>,
     polls_path: PathBuf,
+    feedback: Mutex<feedback::FeedbackDb>,
+    feedback_path: PathBuf,
+    stats: Mutex<stats::StatsDb>,
+    stats_path: PathBuf,
     games: Mutex<HashMap<String, game::RoomState>>,
     games_path: PathBuf,
     /// Cihaz başına (parmak izi) son başarılı bağlantı adresi: sonraki bağlantılar önce onu dener.
@@ -410,6 +422,10 @@ impl Node {
             unlock_attempts: Mutex::new(HashMap::new()),
             polls: Mutex::new(HashMap::new()),
             polls_path: config_dir.join("polls.json"),
+            feedback: Mutex::new(Default::default()),
+            feedback_path: config_dir.join("feedback.json"),
+            stats: Mutex::new(Default::default()),
+            stats_path: config_dir.join("stats.json"),
             games: Mutex::new(HashMap::new()),
             games_path: config_dir.join("games.json"),
             good_addr: Mutex::new(HashMap::new()),
@@ -424,6 +440,8 @@ impl Node {
         let _ = std::fs::create_dir_all(&node.shares_dir);
         node.load_shares();
         node.load_polls();
+        node.load_feedback();
+        node.load_stats();
         node.load_games();
         Ok(node)
     }
@@ -988,6 +1006,9 @@ impl Node {
         let snapshot = {
             let mut map = self.transfers.lock().unwrap();
             let Some(t) = map.get_mut(id) else { return };
+            if t.started.is_none() {
+                t.started = Some((Instant::now(), t.done));
+            }
             t.done += n;
             let now = Instant::now();
             match t.sample {
@@ -1015,13 +1036,26 @@ impl Node {
 
     fn finish_transfer(&self, id: &str, status: Status, error: Option<String>) {
         self.cancels.lock().unwrap().remove(id);
+        let mut finished: Option<(Transfer, f64)> = None;
         self.update_transfer(id, |t| {
+            if status == Status::Done && t.status != Status::Done {
+                // Ortalama hız: ilk bayttan bitişe (bekleme ve onay süresi sayılmaz).
+                let speed = t.started.map_or(0.0, |(at, base)| {
+                    let secs = at.elapsed().as_secs_f64();
+                    if secs >= 0.3 { t.done.saturating_sub(base) as f64 / secs } else { 0.0 }
+                });
+                finished = Some((t.clone(), speed));
+            }
             t.status = status;
             t.error = error;
             t.speed = 0.0;
             t.current_file = None;
             t.finished_at = Some(now_ms());
         });
+        if let Some((mut t, speed)) = finished {
+            t.finished_at = Some(now_ms());
+            self.record_transfer_stat(&t, speed);
+        }
         self.save_history();
     }
 
@@ -1267,6 +1301,13 @@ impl Node {
                 let reply = self.accept_poll_vote(&client_fp, &poll_id, option);
                 write_msg(&mut wr, &reply).await.map_err(|e| e.to_string())
             }
+            Message::FeedbackSync { device, entries, votes, statuses } => {
+                if device.fingerprint != client_fp {
+                    return Err("cihaz kimliği sertifikayla eşleşmiyor".into());
+                }
+                let reply = self.accept_feedback_sync(&client_fp, entries, votes, statuses);
+                write_msg(&mut wr, &reply).await.map_err(|e| e.to_string())
+            }
             Message::GameUpdate { device, room, host_name } => {
                 if device.fingerprint != client_fp {
                     return Err("cihaz kimliği sertifikayla eşleşmiyor".into());
@@ -1364,8 +1405,7 @@ impl Node {
                 if device.fingerprint != client_fp {
                     return Err("cihaz kimliği sertifikayla eşleşmiyor".into());
                 }
-                let (_rd, wr) = (rd, wr);
-                self.serve_screen(device.fingerprint.clone(), session, wr).await
+                self.serve_screen(device.fingerprint.clone(), session, rd, wr).await
             }
             Message::ArenaJoin { device, room_id } => {
                 if device.fingerprint != client_fp {

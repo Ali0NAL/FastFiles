@@ -104,10 +104,18 @@
         <p>Diğer bilgisayarlarda da FastFiles açık olmalı. Birkaç saniye içinde burada görünürler.</p>
         <p class="muted small">Görünmüyorsa <a href="#" id="link-add-peer">IP adresiyle ekleyin</a>. Bu bilgisayarın adresi: <b id="empty-ip">—</b></p>
       </div>
-      <p class="hint" id="drop-hint">
-        <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0-4-4m4 4 4-4M5 21h14"/></svg>
-        Dosya veya klasörleri bir cihazın üzerine sürükleyip bırakın · Ctrl+V ile panodakini gönderin
-      </p>
+      <div class="peers-foot">
+        <p class="hint" id="drop-hint">
+          <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0-4-4m4 4 4-4M5 21h14"/></svg>
+          Dosya veya klasörleri bir cihazın üzerine sürükleyip bırakın · Ctrl+V ile panodakini gönderin
+        </p>
+        <!-- Geliştirme kutusu: fikir / hata bildirimi (herkese açık) -->
+        <button class="gk-launch" id="btn-feedback" title="Bir sonraki sürüm için fikrinizi ya da karşılaştığınız hatayı yazın (herkes görür)">
+          <span class="gk-launch-ic" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 0 0-3.6 10.8c.6.5 1 1.2 1 2V16h5.2v-.2c0-.8.4-1.5 1-2A6 6 0 0 0 12 3z"/></svg></span>
+          <span class="gk-launch-txt"><b>Geliştirme kutusu</b><small>Fikir ya da hata yaz</small></span>
+          <span class="tab-badge" id="feedback-badge" hidden>0</span>
+        </button>
+      </div>
     </section>
 
     <aside class="panel side-panel">
@@ -133,10 +141,16 @@
 
       <div class="tab-body" id="tab-chats" hidden>
         <div class="convs-head">
-          <button class="btn soft small" id="btn-new-group">
-            <svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 19c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5M19 8v6M16 11h6"/></svg>Yeni grup
+          <!-- Tüm sohbetlerde arama (metin ve dosya adları) -->
+          <label class="conv-search" id="conv-search-wrap">
+            <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>
+            <input id="conv-search" type="search" placeholder="Tüm sohbetlerde ara…" autocomplete="off" spellcheck="false" />
+          </label>
+          <button class="btn soft small" id="btn-new-group" title="Yeni grup">
+            <svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 19c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5M19 8v6M16 11h6"/></svg><span>Yeni grup</span>
           </button>
         </div>
+        <div class="search-hits" id="search-hits" hidden></div>
         <div class="convs" id="convs"></div>
         <div class="empty small-empty" id="convs-empty">
           <svg viewBox="0 0 24 24" class="empty-icon"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg>
@@ -313,6 +327,7 @@
           <button class="icon-btn sm" id="chat-search-next" title="Sonraki (Enter)"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
           <button class="icon-btn sm" id="chat-search-close" title="Kapat (Esc)"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
         </div>
+        <div class="pin-bar" id="pin-bar" hidden></div>
         <div class="messages" id="messages"></div>
         <div class="reply-bar" id="reply-bar" hidden>
           <div class="rb-line"></div>
@@ -321,16 +336,21 @@
         </div>
         <div class="mention-pop" id="mention-pop" hidden></div>
         <div class="composer" id="composer-wrap">
-          <button class="attach-btn" id="chat-attach" title="Dosya gönder (ya da dosyaları sohbete sürükleyin)">
-            <svg viewBox="0 0 24 24"><path d="M20 11.5 12.4 19a5 5 0 0 1-7.1-7.1l7.8-7.8a3.3 3.3 0 0 1 4.7 4.7l-7.8 7.8a1.7 1.7 0 0 1-2.4-2.4l7.1-7.1"/></svg>
-          </button>
-          <button class="attach-btn" id="chat-shot" title="Ekran görüntüsü al, üzerine çiz ve gönder">
-            <svg viewBox="0 0 24 24"><path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16"/><circle cx="12" cy="12" r="3"/></svg>
-          </button>
-          <button class="attach-btn" id="chat-emoji" title="Emoji ekle">
-            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5s1.3 2 3.5 2 3.5-2 3.5-2M9 9.5h.01M15 9.5h.01"/></svg>
-          </button>
-          <textarea id="composer" rows="1" maxlength="4000" placeholder="Mesaj yazın…" spellcheck="true"></textarea>
+          <!-- Yazı alanı ve araçlar tek kutuda: dar panelde yazıya yer kalsın (dar ekranda araçlar alta iner). -->
+          <div class="composer-field">
+            <textarea id="composer" rows="1" maxlength="4000" placeholder="Mesaj yazın…" spellcheck="true"></textarea>
+            <div class="composer-tools">
+              <button class="attach-btn" id="chat-emoji" title="Emoji ekle">
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5s1.3 2 3.5 2 3.5-2 3.5-2M9 9.5h.01M15 9.5h.01"/></svg>
+              </button>
+              <button class="attach-btn" id="chat-shot" title="Ekran görüntüsü al, üzerine çiz ve gönder">
+                <svg viewBox="0 0 24 24"><path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+              <button class="attach-btn" id="chat-attach" title="Dosya gönder (ya da dosyaları sohbete sürükleyin)">
+                <svg viewBox="0 0 24 24"><path d="M20 11.5 12.4 19a5 5 0 0 1-7.1-7.1l7.8-7.8a3.3 3.3 0 0 1 4.7 4.7l-7.8 7.8a1.7 1.7 0 0 1-2.4-2.4l7.1-7.1"/></svg>
+              </button>
+            </div>
+          </div>
           <button class="send-btn" id="chat-send" title="Gönder (Enter)">
             <svg viewBox="0 0 24 24"><path d="M5 12h13M13 6l6 6-6 6"/></svg>
           </button>
@@ -440,7 +460,7 @@
       </button>
     </div>
     <div class="office-pick" id="office-pick" hidden>
-      <span>Oturduğunuz koltuğa tıklayın</span>
+      <span>Boş koltuğa tıklayıp oturun · birinin koltuğunu istemek için dolu koltuğa tıklayın</span>
       <button class="btn ghost small" id="office-unseat">Koltuktan kalk</button>
       <button class="btn small" id="office-pick-done">Bitti</button>
     </div>
@@ -460,12 +480,18 @@
       <div class="sv-title" id="sv-title"></div>
       <span class="sv-info" id="sv-info"></span>
       <span class="spacer"></span>
+      <div class="sv-ink" id="sv-ink" hidden>
+        <button class="sv-pen" id="sv-pen" title="Ekrana çiz (D): çizdiğiniz, paylaşanın ekranında birkaç saniye görünür">✏️ <span>Çiz</span></button>
+        <div class="sv-colors" id="sv-colors" role="radiogroup" aria-label="Kalem rengi"></div>
+        <button class="icon-btn sm" id="sv-ink-clear" title="Çizimlerimi sil">🧽</button>
+      </div>
       <button class="btn ghost small" id="sv-fit" title="Sığdır / gerçek boyut">Gerçek boyut</button>
       <button class="icon-btn sm" id="sv-full" title="Tam ekran (F)"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg></button>
       <button class="icon-btn sm" id="sv-close" title="İzlemeyi bırak (Esc)"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
     </div>
     <div class="sv-stage" id="sv-stage">
       <img id="sv-img" alt="" draggable="false" />
+      <canvas class="sv-ink-canvas" id="sv-ink-canvas"></canvas>
       <div class="sv-wait" id="sv-wait">Bağlanılıyor…</div>
     </div>
   </section>

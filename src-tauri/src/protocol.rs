@@ -158,6 +158,17 @@ pub enum Message {
     /// Oy (yalnızca oylamanın sahibine gönderilir). Yanıt: PollAck / ChatReject.
     PollVote { device: DeviceInfo, poll_id: String, option: u32 },
     PollAck,
+    /// Geliştirme kutusu kayıtları (yalnızca yazarından kabul edilir). Yanıt: FeedbackAck / ChatReject.
+    /// `votes`: göndericinin kendi +1 oyları; `statuses`: yayıncının imzaladığı durumlar (herkes aktarabilir).
+    FeedbackSync {
+        device: DeviceInfo,
+        entries: Vec<crate::node::feedback::Feedback>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        votes: Vec<crate::node::feedback::FeedbackVote>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        statuses: Vec<crate::node::feedback::FeedbackStatus>,
+    },
+    FeedbackAck,
     /// Oyun odası (yalnızca oda sahibinden kabul edilir). Yanıt: GameReply.
     GameUpdate { device: DeviceInfo, room: crate::node::game::GameRoom, host_name: String },
     /// Oyuncunun hamlesi/kararı (yalnızca oda sahibine gider). Yanıt: GameReply (odanın güncel hâliyle).
@@ -204,7 +215,27 @@ pub enum Message {
     /// Arena maçına katılım (oda sahibine). Ardından bağlantı gerçek zamanlı çerçevelerle sürer
     /// (bkz. `node/arena.rs`); ret `ChatReject` ile gelir.
     ArenaJoin { device: DeviceInfo, room_id: String },
-    ScreenStart { width: u32, height: u32 },
+    /// `ink`: paylaşan ekrana çizimi destekliyor (eski sürümlerde yok → false).
+    ScreenStart {
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        ink: bool,
+    },
+    /// Ekrana çizim (izleyici → paylaşan, açık izleme bağlantısında; yanıt yok). Noktalar ekran
+    /// oranıyla 0–10000 arasıdır. Aynı `stroke` numarasıyla parça parça gelir; `end` çizgiyi bitirir,
+    /// `clear` izleyicinin tüm çizimlerini siler.
+    ScreenInk {
+        stroke: u32,
+        #[serde(default)]
+        color: u8,
+        #[serde(default)]
+        points: Vec<[u16; 2]>,
+        #[serde(default)]
+        end: bool,
+        #[serde(default)]
+        clear: bool,
+    },
     /// Birlikte izle odası (yalnızca oda sahibinden kabul edilir). Yanıt: GroupAck / ChatReject.
     WatchUpdate {
         device: DeviceInfo,

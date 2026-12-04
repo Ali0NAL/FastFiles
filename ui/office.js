@@ -949,6 +949,71 @@ export function createOffice(root, hooks = {}) {
   });
   stripeTex.wrapS = stripeTex.wrapT = THREE.RepeatWrapping;
 
+  // Uçan kâğıt: başlık şeridi ve satırları olan bir sayfa.
+  const docTex = canvasTexture(96, 128, (x, w, h) => {
+    x.fillStyle = '#ffffff';
+    x.fillRect(0, 0, w, h);
+    x.fillStyle = '#7c6cff';
+    x.fillRect(10, 12, w * 0.55, 9);
+    x.fillStyle = '#c9cde0';
+    for (let y = 32; y < h - 12; y += 11) x.fillRect(10, y, (w - 20) * (y % 3 ? 1 : 0.7), 4);
+  });
+  const sheetGeo = new THREE.BoxGeometry(0.15, 0.003, 0.2);
+  const pileMat = new THREE.MeshStandardMaterial({ map: docTex, roughness: 0.75 });
+
+  /** Kâğıt yaprakları (en üstte biraz dağınık). */
+  function makeSheets(n, mat) {
+    const g = new THREE.Group();
+    for (let i = 0; i < n; i++) {
+      const s = new THREE.Mesh(sheetGeo, mat);
+      s.position.set((Math.random() - 0.5) * 0.02, i * 0.006, (Math.random() - 0.5) * 0.02);
+      s.rotation.y = (Math.random() - 0.5) * 0.4;
+      s.castShadow = true;
+      s.userData.ph = Math.random() * Math.PI * 2;
+      g.add(s);
+    }
+    return g;
+  }
+
+  // Varan kâğıtlar alıcının masasına, dizüstünün yanına iner; bir süre durup kaybolur.
+  const piles = new Map();
+  function landPile(fp, from, count) {
+    const i = people.get(fp);
+    if (i == null) return;
+    piles.get(fp)?.kill();
+    const slot = slots[i].g;
+    const grp = makeSheets(count, pileMat);
+    grp.rotation.y = slot.rotation.y + (Math.random() - 0.5) * 0.5;
+    const end = slot.localToWorld(new THREE.Vector3(0.36, TOP + 0.003, LAPTOP_Z - 0.06));
+    grp.position.copy(from);
+    scene.add(grp);
+    const flips = grp.children.map((s, k) => ({ s, y: k * 0.0035, rx: (Math.random() - 0.5) * 1.6, rz: (Math.random() - 0.5) * 1.6 }));
+    let t = 0;
+    let alive = true;
+    const handle = { kill() { alive = false; } };
+    piles.set(fp, handle);
+    const STAY = 14;
+    addFx((dt) => {
+      if (!alive) return false;
+      t += dt;
+      if (t < 0.7) {
+        const k = ease(t / 0.7);
+        grp.position.lerpVectors(from, end, k);
+        grp.position.y += Math.sin(k * Math.PI) * 0.12;
+        for (const f of flips) {
+          f.s.rotation.x = f.rx * (1 - k);
+          f.s.rotation.z = f.rz * (1 - k);
+          f.s.position.y = f.y * k + (1 - k) * f.y * 6;
+        }
+      } else if (t > STAY) {
+        const s = 1 - (t - STAY) / 0.6;
+        if (s <= 0) return false;
+        grp.scale.setScalar(s);
+      }
+      return true;
+    }, () => { scene.remove(grp); if (piles.get(fp) === handle) piles.delete(fp); });
+  }
+
   function makeTube(t) {
     const a = deskPos(t.from);
     const b = deskPos(t.to);
@@ -963,14 +1028,10 @@ export function createOffice(root, hooks = {}) {
     const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 80, 0.013, 8), tubeMat);
     scene.add(tube);
 
-    const boxMat = new THREE.MeshStandardMaterial({ roughness: 0.45, emissiveIntensity: 0.35 });
-    const bandMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5 });
-    const pkg = new THREE.Group();
-    const box = new THREE.Mesh(G.box, boxMat);
-    const band = new THREE.Mesh(G.boxBand, bandMat);
-    box.castShadow = true;
-    pkg.add(box, band);
-    const size = Math.min(1.5, 0.75 + Math.log10(Math.max(1, t.total)) / 12);
+    // Dosyalar kâğıt yaprakları olarak uçar: dosya sayısına göre 1–4 yaprak.
+    const boxMat = new THREE.MeshStandardMaterial({ map: docTex, roughness: 0.7, emissiveIntensity: 0.12 });
+    const pkg = makeSheets(Math.min(4, Math.max(1, Math.ceil(Math.log2((t.files || 1) + 1)))), boxMat);
+    const size = Math.min(1.6, 0.95 + Math.log10(Math.max(1, t.total)) / 16);
     pkg.scale.setScalar(size);
     scene.add(pkg);
 
@@ -983,14 +1044,13 @@ export function createOffice(root, hooks = {}) {
       recolor() {
         const c = o.ending === 'bad' ? pal.danger : o.ending === 'good' ? pal.success : pal.accent;
         tubeMat.color.copy(c);
-        boxMat.color.copy(c);
         boxMat.emissive.copy(c);
         bitMat.color.copy(o.ending ? c : pal.accent2);
       },
       dispose() {
         scene.remove(tube, pkg, ...bits);
         tube.geometry.dispose();
-        [tubeMat, boxMat, bandMat, bitMat, map].forEach((x) => x.dispose());
+        [tubeMat, boxMat, bitMat, map].forEach((x) => x.dispose());
       },
     };
     o.recolor();
@@ -1036,6 +1096,7 @@ export function createOffice(root, hooks = {}) {
   }
 
   const _p = new THREE.Vector3();
+  const _q = new THREE.Vector3();
   function updateTubes(dt, now) {
     for (const [id, o] of tubes) {
       const t = o.t;
@@ -1051,8 +1112,18 @@ export function createOffice(root, hooks = {}) {
       o.curve.getPoint(o.shown, _p);
       o.pkg.position.copy(_p);
       const bob = t.status === 'waiting' && !o.ending ? Math.sin(now / 250) * 0.03 : 0;
-      o.pkg.position.y += 0.03 + bob;
-      o.pkg.rotation.y += dt * (active ? 1.6 : 0.4);
+      o.pkg.position.y += 0.06 + bob;
+      // Kâğıtlar uçuş yönüne bakar ve kanat çırpar gibi dalgalanır.
+      o.curve.getTangent(Math.min(0.999, Math.max(0.001, o.shown)), _q);
+      o.pkg.rotation.y = Math.atan2(_q.x, _q.z);
+      o.pkg.rotation.x = -_q.y * 0.6;
+      const flap = active ? 0.45 : 0.12;
+      o.pkg.children.forEach((s, i) => {
+        const ph = s.userData.ph;
+        s.rotation.z = Math.sin(now / 140 + ph) * flap;
+        s.rotation.x = Math.cos(now / 190 + ph + i) * flap * 0.5;
+        s.position.y = i * 0.006 + Math.sin(now / 160 + ph) * 0.012 * (active ? 1 : 0.3);
+      });
 
       o.bits.forEach((b, i) => {
         const k = (o.flow + i / o.bits.length) % 1;
@@ -1063,6 +1134,8 @@ export function createOffice(root, hooks = {}) {
       if (o.ending) {
         if (o.ending === 'good' && !o.arrived && o.shown > 0.97) {
           o.arrived = true;
+          landPile(t.to, o.pkg.position.clone(), o.pkg.children.length);
+          o.pkg.visible = false;
           pop(deskPos(t.to), pal.success, 1.2);
           bubble(t.to, `📎 ${escapeHtml(shorten(t.title, 26))}`, 'good');
           look(t.to, t.from);
@@ -1222,22 +1295,31 @@ export function createOffice(root, hooks = {}) {
     slots.forEach((s) => s.label.classList.toggle('drop', !!dropFp && s.occ?.fp === dropFp));
   }
 
+  // Koltuk seçme modunda bir koltuğa tıklama: boş/kendi/çevrimdışı → oraya otur;
+  // başkası oturuyorsa → ondan koltuğu iste (kabul ederse biz otururuz).
+  const seatClick = (s) => {
+    if (pickMode) {
+      if (!s.occ || s.occ.me || !s.occ.online) hooks.onSeat?.(s.seat.n);
+      else hooks.onSeatRequest?.(s.occ.fp, s.seat.n, s.occ.name);
+      return;
+    }
+    if (s.occ?.online && !s.occ.me) hooks.onPerson?.(s.occ.fp);
+  };
   let down = null;
   renderer.domElement.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY }; });
   renderer.domElement.addEventListener('pointerup', (e) => {
     if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 6) { down = null; return; }
     down = null;
     const s = slotAt(e.clientX, e.clientY);
-    if (!s) return;
-    if (pickMode) { if (!s.occ || s.occ.me || !s.occ.online) hooks.onSeat?.(s.seat.n); return; }
-    if (s.occ?.online && !s.occ.me) hooks.onPerson?.(s.occ.fp);
+    if (s) seatClick(s);
   });
   let hoverSlot = null;
   renderer.domElement.addEventListener('pointermove', (e) => {
     if (e.buttons) return;
     const s = slotAt(e.clientX, e.clientY);
     hoverSlot = s;
-    const clickable = s && (pickMode ? (!s.occ || s.occ.me || !s.occ.online) : (s.occ?.online && !s.occ.me));
+    // Pick modunda her koltuk tıklanabilir (başkasınınki → istek); normalde yalnızca kişiler.
+    const clickable = s && (pickMode || (s.occ?.online && !s.occ.me));
     renderer.domElement.style.cursor = clickable ? 'pointer' : '';
     slots.forEach((x) => x.label.classList.toggle('hover', x === s && !!clickable));
   });
@@ -1248,9 +1330,7 @@ export function createOffice(root, hooks = {}) {
   labelsEl.addEventListener('click', (e) => {
     const el = e.target.closest('.ol');
     const s = slots.find((x) => x.label === el);
-    if (!s) return;
-    if (pickMode) { if (!s.occ || s.occ.me || !s.occ.online) hooks.onSeat?.(s.seat.n); return; }
-    if (s.occ?.online && !s.occ.me) hooks.onPerson?.(s.occ.fp);
+    if (s) seatClick(s);
   });
 
   function setPickMode(on) {

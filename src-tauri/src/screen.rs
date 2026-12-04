@@ -44,7 +44,16 @@ pub struct State {
     watching: Mutex<HashMap<String, (u64, CancellationToken)>>,
     /// Her izlemeye verilen benzersiz numara (eski izleme yenisinin kaydını silmesin diye).
     watch_seq: std::sync::atomic::AtomicU64,
+    /// İzlediğim ve çizim destekleyen oturumlar: oturum → (izleme numarası, çizim kuyruğu).
+    ink_tx: Mutex<HashMap<String, (u64, tokio::sync::mpsc::UnboundedSender<Message>)>>,
 }
+
+/// Bir çizim mesajında en fazla bu kadar nokta.
+const INK_MAX_POINTS: usize = 512;
+/// İzleyici başına saniyede en fazla bu kadar çizim mesajı işlenir (fazlası atılır).
+const INK_MAX_RATE: u32 = 60;
+/// Çizim renkleri (arayüzle aynı sıra).
+const INK_COLORS: u8 = 6;
 
 impl State {
     /// Ekran paylaşıyor ya da izliyor muyum? (Otomatik güncelleme bu sırada uygulamayı kapatmaz.)
@@ -270,7 +279,7 @@ impl Node {
     }
 
     /// İzleyiciye kareleri akıtır (paylaşan tarafta).
-    pub(super) async fn serve_screen(&self, viewer: String, session: String, mut wr: SrvWrite) -> Result<(), String> {
+    pub(super) async fn serve_screen(&self, viewer: String, session: String, mut rd: SrvRead, mut wr: SrvWrite) -> Result<(), String> {
         let found = {
             let mut guard = self.extras.screen.sharing.lock().unwrap();
             match guard.as_mut() {
@@ -286,6 +295,32 @@ impl Node {
             return Ok(());
         };
         self.emit_sharing();
+        // İzleyicinin çizimleri aynı bağlantıdan gelir; ekranın üstündeki şeffaf katmanda gösterilir
+        // (bkz. lib.rs "screen-ink"). Bağlantı kapanınca bu döngü yalnızca bekler.
+        let viewer_name = self.display_name(&viewer);
+        let ink = async {
+            let mut window = (Instant::now(), 0u32);
+            loop {
+                match read_msg_max(&mut rd, 64 * 1024).await {
+                    Ok(Message::ScreenInk { stroke, color, points, end, clear }) => {
+                        if window.0.elapsed() >= Duration::from_secs(1) {
+                            window = (Instant::now(), 0);
+                        }
+                        window.1 += 1;
+                        if window.1 > INK_MAX_RATE {
+                            continue;
+                        }
+                        let points: Vec<[u16; 2]> = points.into_iter().take(INK_MAX_POINTS).map(|[x, y]| [x.min(10_000), y.min(10_000)]).collect();
+                        self.emit(
+                            "screen-ink",
+                            json!({ "viewer": viewer, "name": viewer_name, "stroke": stroke, "color": color % INK_COLORS, "points": points, "end": end, "clear": clear }),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(_) => std::future::pending::<()>().await,
+                }
+            }
+        };
         let result = async {
             // İlk kareyi bekle (yakalama döngüsü izleyici gelince başlar).
             let first = loop {
@@ -298,7 +333,7 @@ impl Node {
                     _ = sleep(Duration::from_secs(10)) => return Err("Ekran yakalanamadı".to_string()),
                 }
             };
-            write_msg(&mut wr, &Message::ScreenStart { width: first.width, height: first.height }).await.map_err(|e| e.to_string())?;
+            write_msg(&mut wr, &Message::ScreenStart { width: first.width, height: first.height, ink: true }).await.map_err(|e| e.to_string())?;
             let mut frame = first;
             loop {
                 // İzleyici donarsa (okumayı bırakırsa) yazma sonsuza kadar beklemesin: görev, bağlantı
@@ -324,8 +359,13 @@ impl Node {
             let _ = wr.write_all(&0u32.to_be_bytes()).await;
             let _ = wr.flush().await;
             Ok(())
-        }
-        .await;
+        };
+        let result = tokio::select! {
+            r = result => r,
+            _ = ink => Ok(()),
+        };
+        // Bu izleyicinin ekranda kalan çizimleri silinsin.
+        self.emit("screen-ink", json!({ "viewer": viewer, "name": viewer_name, "stroke": 0, "color": 0, "points": [], "end": true, "clear": true }));
         if let Some(s) = self.extras.screen.sharing.lock().unwrap().as_mut() {
             if let Some(i) = s.viewers.iter().position(|v| *v == viewer) {
                 s.viewers.remove(i);
@@ -373,7 +413,7 @@ impl Node {
     pub async fn screen_watch(
         self: &Arc<Self>,
         session: &str,
-        mut on_start: impl FnMut(u32, u32) + Send,
+        mut on_start: impl FnMut(u32, u32, bool) + Send,
         mut on_frame: impl FnMut(Vec<u8>) -> bool + Send,
     ) -> Result<(), String> {
         let sharer = self.extras.screen.offers.lock().unwrap().get(session).map(|o| o.0.clone()).ok_or("Bu paylaşım artık yok")?;
@@ -392,11 +432,29 @@ impl Node {
                 r = timeout(Duration::from_secs(15), read_msg_max(&mut s, 4096)) => r.map_err(|_| "Paylaşan yanıt vermedi".to_string())?.map_err(|e| e.to_string())?,
                 _ = stop.cancelled() => return Ok(()),
             };
-            match start {
-                Message::ScreenStart { width, height } => on_start(width, height),
+            let ink = match start {
+                Message::ScreenStart { width, height, ink } => {
+                    on_start(width, height, ink);
+                    ink
+                }
                 Message::ChatReject { .. } => return Err("Paylaşan izin vermedi".into()),
                 _ => return Err("Beklenmeyen yanıt".into()),
+            };
+            // Okuma (kareler) ve yazma (çizimler) ayrılır: çizim, kare okumasını yarıda kesmesin.
+            let (mut s, mut wr) = tokio::io::split(s);
+            let (tx, mut ink_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+            if ink {
+                self.extras.screen.ink_tx.lock().unwrap().insert(session.to_string(), (my_id, tx.clone()));
             }
+            let _keep = tx;
+            tokio::spawn(async move {
+                while let Some(m) = ink_rx.recv().await {
+                    if write_msg(&mut wr, &m).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = wr.shutdown().await;
+            });
             loop {
                 let mut len = [0u8; 4];
                 tokio::select! {
@@ -419,7 +477,7 @@ impl Node {
                     break;
                 }
             }
-            let _ = s.shutdown().await;
+            // Çizim kuyruğu kapanınca yazan görev bağlantıyı kapatır.
             Ok(())
         }
         .await;
@@ -431,7 +489,20 @@ impl Node {
                 watching.remove(session);
             }
         }
+        {
+            let mut ink = self.extras.screen.ink_tx.lock().unwrap();
+            if ink.get(session).is_some_and(|(id, _)| *id == my_id) {
+                ink.remove(session);
+            }
+        }
         result
+    }
+
+    /// İzlediğim paylaşımın ekranına çizim gönderir (paylaşan çizimi desteklemiyorsa hata).
+    pub fn screen_ink(&self, session: &str, stroke: u32, color: u8, points: Vec<[u16; 2]>, end: bool, clear: bool) -> Result<(), String> {
+        let tx = self.extras.screen.ink_tx.lock().unwrap().get(session).map(|(_, tx)| tx.clone()).ok_or("Bu paylaşımda çizim yapılamıyor")?;
+        let points = points.into_iter().take(INK_MAX_POINTS).map(|[x, y]| [x.min(10_000), y.min(10_000)]).collect();
+        tx.send(Message::ScreenInk { stroke, color: color % INK_COLORS, points, end, clear }).map_err(|_| "İzleme bitti".to_string())
     }
 
     pub fn screen_watch_stop(&self, session: &str) {

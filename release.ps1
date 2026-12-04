@@ -57,6 +57,9 @@ Push-Location "$root\src-tauri"
 # cargo bilgi mesajlarını stderr'e yazar; PowerShell 5.1 bunları hata sanmasın, çıkış koduna bakıyoruz.
 $ErrorActionPreference = 'Continue'
 try {
+    # Önce birim testleri: biri kırılırsa sürüm paketlenmez.
+    cargo test
+    if ($LASTEXITCODE) { throw "Testler başarısız" }
     cargo tauri build
     if ($LASTEXITCODE) { throw "Derleme başarısız" }
     cargo build --release --bin ff-release

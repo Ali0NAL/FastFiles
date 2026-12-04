@@ -200,6 +200,18 @@ async fn chat_react(node: NodeState<'_>, key: String, id: String, emoji: String)
     node.inner().chat_react(&key, &id, &emoji)
 }
 
+/// Mesajı sohbette sabitle / sabitlemeyi kaldır (sohbetteki herkese gider).
+#[tauri::command]
+async fn chat_pin(node: NodeState<'_>, key: String, id: String, on: bool) -> Result<ChatMessage, String> {
+    node.inner().chat_pin(&key, &id, on)
+}
+
+/// Tüm sohbetlerde arama.
+#[tauri::command]
+async fn chat_search(node: NodeState<'_>, query: String) -> Result<Vec<chat::SearchHit>, String> {
+    Ok(node.inner().chat_search(&query))
+}
+
 #[tauri::command]
 async fn chat_edit(node: NodeState<'_>, key: String, id: String, text: String) -> Result<ChatMessage, String> {
     node.inner().chat_edit(&key, &id, &text)
@@ -213,6 +225,18 @@ async fn chat_delete(node: NodeState<'_>, key: String, id: String) -> Result<Cha
 #[tauri::command]
 async fn chat_nudge(node: NodeState<'_>, fingerprint: String) -> Result<(), String> {
     node.inner().chat_nudge(&fingerprint)
+}
+
+/// Sanal ofis: bir kişiye "koltuğunu bana bırak" isteği gönderir.
+#[tauri::command]
+async fn seat_request(node: NodeState<'_>, fingerprint: String, seat: u8) -> Result<(), String> {
+    node.inner().seat_request(&fingerprint, seat)
+}
+
+/// Koltuk isteğine yanıt (kabul/ret).
+#[tauri::command]
+async fn seat_reply(node: NodeState<'_>, fingerprint: String, seat: u8, ok: bool) -> Result<(), String> {
+    node.inner().seat_reply(&fingerprint, seat, ok)
 }
 
 /// Eğlence modu (oyunlar, ekran animasyonları, dürtme, birlikte izle, 3B ofis) açık mı?
@@ -301,8 +325,8 @@ async fn screen_watch(
     node.inner()
         .screen_watch(
             &session,
-            move |w, h| {
-                let _ = start_channel.send(tauri::ipc::InvokeResponseBody::Json(format!("{{\"width\":{w},\"height\":{h}}}")));
+            move |w, h, ink| {
+                let _ = start_channel.send(tauri::ipc::InvokeResponseBody::Json(format!("{{\"width\":{w},\"height\":{h},\"ink\":{ink}}}")));
             },
             move |jpeg| on_frame.send(tauri::ipc::InvokeResponseBody::Raw(jpeg)).is_ok(),
         )
@@ -312,6 +336,44 @@ async fn screen_watch(
 #[tauri::command]
 fn screen_watch_stop(node: NodeState, session: String) {
     node.screen_watch_stop(&session);
+}
+
+/// İzlenen ekrana çizim (noktalar 0–10000 ekran oranı).
+#[tauri::command]
+fn screen_ink(node: NodeState, session: String, stroke: u32, color: u8, points: Vec<[u16; 2]>, end: bool, clear: bool) -> Result<(), String> {
+    node.screen_ink(&session, stroke, color, points, end, clear)
+}
+
+/// Paylaşan tarafta izleyicilerin çizimlerini gösteren şeffaf, tıklamaları geçiren katman
+/// (paylaşılan ana ekranın tamamını kaplar). Paylaşım bitince kapanır.
+fn ensure_ink_overlay(app: &AppHandle) {
+    if app.get_webview_window("ink").is_some() {
+        return;
+    }
+    let Some(mon) = app.primary_monitor().ok().flatten() else { return };
+    let built = tauri::WebviewWindowBuilder::new(app, "ink", tauri::WebviewUrl::App("ink.html".into()))
+        .title("FastFiles çizim katmanı")
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .focused(false)
+        .shadow(false)
+        .visible(false)
+        .build();
+    if let Ok(w) = built {
+        let _ = w.set_position(*mon.position());
+        let _ = w.set_size(*mon.size());
+        let _ = w.set_ignore_cursor_events(true);
+        let _ = w.show();
+    }
+}
+
+fn close_ink_overlay(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("ink") {
+        let _ = w.close();
+    }
 }
 
 #[tauri::command]
@@ -369,6 +431,80 @@ fn phone_unoffer(node: NodeState, index: usize) -> serde_json::Value {
 #[tauri::command]
 fn show_window(app: AppHandle) {
     show_main(&app);
+}
+
+// ───────────────────────────── Ekran kenarı bırakma alanı ─────────────────────────────
+// Ana ekranın kenarında ince, her zaman üstte duran bir şerit ("dock" penceresi). Üstüne dosya
+// sürüklenince genişleyip kişileri gösterir; bir kişinin üstüne bırakılan dosyalar ona gider.
+
+/// Şeridin hangi kenarda olduğu ("left" / "right").
+static DOCK_SIDE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+const DOCK_THIN: f64 = 14.0;
+const DOCK_THIN_H: f64 = 150.0;
+const DOCK_WIDE: f64 = 330.0;
+const DOCK_WIDE_H: f64 = 480.0;
+
+/// Şeridi yerleştirir: kapalıyken ince tutamak, açıkken kişi paneli (mantıksal piksel).
+fn place_dock(app: &AppHandle, open: bool) {
+    let Some(w) = app.get_webview_window("dock") else { return };
+    let Some(mon) = app.primary_monitor().ok().flatten() else { return };
+    let scale = mon.scale_factor();
+    let (mx, my) = (mon.position().x as f64, mon.position().y as f64);
+    let (mw, mh) = (mon.size().width as f64, mon.size().height as f64);
+    let (lw, lh) = if open { (DOCK_WIDE, DOCK_WIDE_H.min(mh / scale - 40.0)) } else { (DOCK_THIN, DOCK_THIN_H) };
+    let (pw, ph) = (lw * scale, lh * scale);
+    let right = DOCK_SIDE.lock().unwrap().as_str() == "right";
+    let x = if right { mx + mw - pw } else { mx };
+    // Tutamak ekranın yaklaşık %40 yüksekliğinde; panel aynı merkezde açılır.
+    let cy = my + mh * 0.4;
+    let y = (cy - ph / 2.0).clamp(my, my + mh - ph);
+    let _ = w.set_size(tauri::PhysicalSize::new(pw.round() as u32, ph.round() as u32));
+    let _ = w.set_position(tauri::PhysicalPosition::new(x.round() as i32, y.round() as i32));
+}
+
+/// Bırakma alanını açar/kapatır ya da kenarını değiştirir (ayar arayüzde tutulur).
+#[tauri::command]
+fn dock_set(app: AppHandle, enabled: bool, side: String) {
+    *DOCK_SIDE.lock().unwrap() = if side == "right" { "right".into() } else { "left".into() };
+    if !enabled || cfg!(target_os = "linux") {
+        if let Some(w) = app.get_webview_window("dock") {
+            let _ = w.close();
+        }
+        return;
+    }
+    if app.get_webview_window("dock").is_none() {
+        let built = tauri::WebviewWindowBuilder::new(&app, "dock", tauri::WebviewUrl::App("dock.html".into()))
+            .title("FastFiles bırakma alanı")
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .focused(false)
+            .shadow(false)
+            .visible(false)
+            .build();
+        if built.is_err() {
+            return;
+        }
+    }
+    place_dock(&app, false);
+    if let Some(w) = app.get_webview_window("dock") {
+        let _ = w.show();
+    }
+}
+
+/// Sürükleme şeridin üstüne gelince panel açılır, çıkınca / bırakınca kapanır.
+#[tauri::command]
+fn dock_expand(app: AppHandle, open: bool) {
+    place_dock(&app, open);
+}
+
+/// Panelde kişi seçmeden bırakılan dosyalar: ana pencerede "kime gönderilsin?" sorulur.
+#[tauri::command]
+fn dock_to_main(app: AppHandle, paths: Vec<String>) {
+    show_main(&app);
+    queue_send(&app, paths);
 }
 
 /// Pencereyi kısa süre sağa sola sallar (dürtme).
@@ -618,6 +754,51 @@ async fn poll_remove(node: NodeState<'_>, id: String) -> Result<(), String> {
 #[tauri::command]
 fn poll_mark_seen(node: NodeState, id: String) {
     node.poll_mark_seen(&id);
+}
+
+// ───────────── Geliştirme kutusu ─────────────
+
+use node::feedback::FeedbackView;
+
+#[tauri::command]
+async fn feedback_list(node: NodeState<'_>) -> Result<Vec<FeedbackView>, String> {
+    Ok(node.feedback_list())
+}
+
+/// Fikir ("idea") ya da hata ("bug") bildirimi: ağdaki herkese gider. Hata bildiriminde
+/// `include_system` ise işletim sistemi ve mimari de eklenir.
+#[tauri::command]
+async fn feedback_create(node: NodeState<'_>, kind: String, text: String, include_system: Option<bool>) -> Result<FeedbackView, String> {
+    node.feedback_create(&kind, &text, include_system.unwrap_or(true))
+}
+
+#[tauri::command]
+async fn feedback_delete(node: NodeState<'_>, id: String) -> Result<(), String> {
+    node.feedback_delete(&id)
+}
+
+/// "+1 / ben de istiyorum" oyu (on=false geri alır).
+#[tauri::command]
+async fn feedback_vote(node: NodeState<'_>, id: String, on: bool) -> Result<(), String> {
+    node.feedback_vote(&id, on)
+}
+
+/// (Yalnızca yayıncı) durum: "" | planned | doing | done | declined; done için sürüm.
+#[tauri::command]
+async fn feedback_set_status(node: NodeState<'_>, id: String, status: String, version: Option<String>) -> Result<(), String> {
+    node.feedback_set_status(&id, &status, version.as_deref().unwrap_or(""))
+}
+
+/// Arayüz için: bu bilgisayar yayıncı mı (durum koyabilir mi), hata bildirimine eklenecek sistem bilgisi.
+#[tauri::command]
+async fn feedback_meta(node: NodeState<'_>) -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({ "publisher": node.feedback_is_publisher(), "system": node.feedback_system_label() }))
+}
+
+/// Kullanım özeti (haftalık / yıllık). `tz`: yerel saatin UTC'den farkı (dakika).
+#[tauri::command]
+async fn recap(node: NodeState<'_>, from: u64, to: u64, tz: i32) -> Result<node::stats::Recap, String> {
+    Ok(node.recap(from, to, tz))
 }
 
 // ───────────── Oyunlar ─────────────
@@ -1260,6 +1441,9 @@ pub fn run() {
                             },
                         );
                     }
+                    // İzleyici ekrana çiziyor: şeffaf çizim katmanı açılır (olay oraya da gider).
+                    "screen-ink" if payload["clear"] != true => ensure_ink_overlay(&emit_handle),
+                    "screen-sharing" if payload["active"] == false => close_ink_overlay(&emit_handle),
                     _ => {}
                 }
                 let _ = emit_handle.emit(event, payload);
@@ -1398,6 +1582,13 @@ pub fn run() {
             poll_close,
             poll_remove,
             poll_mark_seen,
+            feedback_list,
+            feedback_create,
+            feedback_delete,
+            feedback_vote,
+            feedback_set_status,
+            feedback_meta,
+            recap,
             game_list,
             game_invite,
             game_act,
@@ -1420,9 +1611,13 @@ pub fn run() {
             open_url,
             set_status,
             chat_react,
+            chat_pin,
+            chat_search,
             chat_edit,
             chat_delete,
             chat_nudge,
+            seat_request,
+            seat_reply,
             chat_effect,
             set_fun_mode,
             chat_queue_files,
@@ -1434,6 +1629,10 @@ pub fn run() {
             screen_share_stop,
             screen_watch,
             screen_watch_stop,
+            screen_ink,
+            dock_set,
+            dock_expand,
+            dock_to_main,
             screen_dismiss,
             watch_start,
             watch_act,

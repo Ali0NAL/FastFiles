@@ -7,6 +7,7 @@ import { workAvatarSvg, WORK_AVATARS } from './workavatars.js';
 const T = window.__TAURI__;
 // macOS'ta kısayollar ⌘ ile gösterilir, dosya yöneticisinin adı Finder'dır.
 const IS_MAC = /Mac/i.test(navigator.platform || navigator.userAgent || '');
+const IS_LINUX = /Linux/i.test(navigator.platform || '') && !/Android/i.test(navigator.userAgent || '');
 const K = (s) => IS_MAC
   ? s.replace(/Ctrl\+Shift\+PrtSc/g, '⌘⇧2').replace(/Ctrl\+Shift\+/g, '⌘⇧').replace(/Ctrl\+/g, '⌘')
   : s;
@@ -57,6 +58,8 @@ const state = {
 
 // ───────────────────────────── Yardımcılar ─────────────────────────────
 
+// Tüm sohbetlerde arama durumu (Mesajlar sekmesi).
+const gsearch = { q: '', timer: 0, seq: 0 };
 const $ = (s, root = document) => root.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const nf1 = new Intl.NumberFormat('tr-TR', { maximumFractionDigits: 1 });
@@ -877,6 +880,31 @@ function updateTransfersChrome() {
   $('#btn-clear').hidden = state.tab !== 'transfers' || !all.some((t) => !['waiting', 'active'].includes(t.status));
 }
 
+/** Dosya karşıya ulaştı: kişinin avatarına kâğıt uçar, halka yayılır, ✓ rozeti belirir. */
+function deliveredFx(fp, title = '') {
+  if (!fp || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const targets = [...document.querySelectorAll('.peer')].filter((el) => el.dataset.fp === fp)
+    .map((el) => el.querySelector('.avatar-wrap .avatar')).filter(Boolean);
+  if (state.openChat === fp && chatOpen()) targets.push($('#chat-avatar'));
+  const icon = /\.(png|jpe?g|gif|webp|psd|svg)$/i.test(title) ? '🖼️' : /\.(mp4|mov|mkv|avi)$/i.test(title) ? '🎬' : title.includes('.') ? '📄' : '📁';
+  for (const av of targets) {
+    // Efekt avatarın kapsayıcısına, avatarın tam üstüne yerleşir.
+    const host = av.parentElement;
+    if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+    host.querySelector(':scope > .dlv-fx')?.remove();
+    const fx = document.createElement('span');
+    fx.className = 'dlv-fx';
+    Object.assign(fx.style, { inset: 'auto', left: `${av.offsetLeft - 8}px`, top: `${av.offsetTop - 8}px`, width: `${av.offsetWidth + 16}px`, height: `${av.offsetHeight + 16}px` });
+    fx.innerHTML = `<i class="ring"></i><i class="ring r2"></i><span class="doc">${icon}</span>${
+      Array.from({ length: 8 }, (_, k) => `<i class="spark" style="--a:${k * 45}deg"></i>`).join('')}<span class="check">✓</span>`;
+    host.appendChild(fx);
+    av.classList.remove('dlv-bump');
+    void av.offsetWidth;
+    av.classList.add('dlv-bump');
+    setTimeout(() => { fx.remove(); av.classList.remove('dlv-bump'); }, 3200);
+  }
+}
+
 function onTransfer(t) {
   const prev = state.transfers.get(t.id);
   state.transfers.set(t.id, t);
@@ -893,6 +921,7 @@ function onTransfer(t) {
       });
     } else {
       toast(`"${t.title}" gönderildi → ${t.peerName}`, { type: 'success' });
+      deliveredFx(state.peers.find((p) => p.id === t.peerId)?.fingerprint, t.title);
     }
   } else if (t.status === 'declined') {
     toast(t.error || `${t.peerName} gönderimi reddetti`, { type: 'error' });
@@ -1136,6 +1165,25 @@ function showSettings() {
     </div>
     <hr class="sep" />
     <div class="field">
+      <label>Özetim</label>
+      <div class="version-row">
+        <button class="btn small" id="s-recap-year">✨ ${new Date().getFullYear()} özetim</button>
+        <button class="btn ghost small" id="s-recap-week">Geçen haftanın özeti</button>
+      </div>
+      <label class="check"><input type="checkbox" id="s-recap-weekly" ${weeklyRecapOn() ? 'checked' : ''} /> <span>Her hafta başında haftalık özeti göster (atlanabilir)</span></label>
+      <span class="help">Dosya ve mesaj alışkanlıklarından animasyonlu bir özet. Yalnızca bu bilgisayarda hesaplanır, kimseyle paylaşılmaz.</span>
+    </div>
+    ${IS_LINUX ? '' : `<div class="field">
+      <label>Ekran kenarı bırakma alanı</label>
+      <label class="check"><input type="checkbox" id="s-dock" ${dockPrefs().enabled ? 'checked' : ''} />
+        <span>Ekranın kenarında ince bir şerit göster<br><span class="muted small">Herhangi bir yerden dosyayı şeride sürükleyin, açılan kişilerden birinin üstüne bırakın.</span></span></label>
+      <div class="seg small" id="s-dock-side">
+        <button data-side="left" class="${dockPrefs().side === 'left' ? 'on' : ''}">Sol kenar</button>
+        <button data-side="right" class="${dockPrefs().side === 'right' ? 'on' : ''}">Sağ kenar</button>
+      </div>
+    </div>`}
+    <hr class="sep" />
+    <div class="field">
       <label>Güncellemeler</label>
       <div class="version-row">
         <span>Kullandığınız sürüm: <span class="v">v${esc(state.update?.current || '')}</span></span>
@@ -1209,6 +1257,17 @@ function showSettings() {
   };
   }
   m.querySelector('#s-notes').onclick = () => { closeModal(); showReleaseNotes(); };
+  m.querySelector('#s-recap-year').onclick = () => openRecapKind('year');
+  m.querySelector('#s-recap-week').onclick = () => openRecapKind('week');
+  m.querySelector('#s-recap-weekly').onchange = (e) => lsSet(RECAP_WEEKLY_KEY, e.target.checked ? 'on' : 'off');
+  m.querySelector('#s-dock')?.addEventListener('change', (e) => { lsSet(DOCK_ON_KEY, e.target.checked ? 'on' : 'off'); applyDock(); });
+  m.querySelector('#s-dock-side')?.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-side]');
+    if (!b) return;
+    lsSet(DOCK_SIDE_KEY, b.dataset.side);
+    m.querySelectorAll('#s-dock-side button').forEach((x) => x.classList.toggle('on', x === b));
+    applyDock();
+  });
   m.querySelector('#s-import').onclick = async () => {
     const file = await api.pick({ multiple: false, directory: false, title: 'FastFiles güncelleme paketi', filters: [{ name: 'FastFiles güncellemesi', extensions: ['ffupdate'] }] });
     if (!file) return;
@@ -1531,8 +1590,10 @@ function shortTime(ms) {
 
 function renderConvs() {
   const list = [...state.chats.values()].sort((a, b) => (b.last?.at || 0) - (a.last?.at || 0));
-  $('#convs-empty').hidden = list.length > 0;
-  $('#convs').hidden = list.length === 0;
+  // Genel arama açıkken liste yerine sonuçlar görünür.
+  const searching = gsearch.q.length >= 2;
+  $('#convs-empty').hidden = searching || list.length > 0;
+  $('#convs').hidden = searching || list.length === 0;
   $('#convs').innerHTML = list.map((c) => {
     const g = c.group;
     const online = !g && !!peerByFp(c.fingerprint);
@@ -2182,6 +2243,7 @@ function renderMessages(forceBottom = false) {
   const box = $('#messages');
   const hitRe = searchRegex();
   const list = state.history.get(state.openChat) || [];
+  renderPinBar(list);
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   if (!list.length) {
     box.innerHTML = `<div class="empty small-empty"><h3>Henüz mesaj yok</h3>
@@ -2272,7 +2334,11 @@ $('#messages').addEventListener('click', async (e) => {
 function autoGrow() {
   const ta = $('#composer');
   ta.style.height = 'auto';
-  ta.style.height = `${Math.min(ta.scrollHeight, 130)}px`;
+  // Boş textarea'nın scrollHeight'i placeholder sarınca şişebilir (2 satır görünür); boşken
+  // ölçme, CSS min-height ile tek satırda ve düğmelerle hizalı kalsın.
+  if (ta.value) ta.style.height = `${Math.min(ta.scrollHeight, 140)}px`;
+  // Kaydırma çubuğu yalnızca yazı sığmayınca görünsün.
+  ta.style.overflowY = ta.scrollHeight > 140 ? 'auto' : 'hidden';
 }
 
 function updateComposerNote() {
@@ -2647,6 +2713,7 @@ function onNotificationClick(target = {}) {
   // Kilitliyken hiçbir ekran açılmaz; kilit açılınca kullanıcı kendisi bakar.
   if (lockVisible()) return;
   if (target.view === 'phone') return openPhone();
+  if (target.view === 'feedback') return openFeedback();
   if (target.view === 'screen' && target.session) return watchScreen(target.session);
   // Oyun / birlikte izle bildirimleri iş modunda hiçbir ekran açmaz.
   if ((target.view === 'games' || target.view === 'watch') && !funMode()) return;
@@ -5609,8 +5676,99 @@ const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 ic.reply = '<svg viewBox="0 0 24 24"><path d="M10 8 5 12l5 4M5 12h9a5 5 0 0 1 5 5v1"/></svg>';
 ic.edit = '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/></svg>';
 ic.smile = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5s1.3 2 3.5 2 3.5-2 3.5-2M9 9.5h.01M15 9.5h.01"/></svg>';
+ic.pin = '<svg viewBox="0 0 24 24"><path d="M9 4h6l-1 6 4 4H6l4-4z"/><path d="M12 14v7"/></svg>';
+
+// ── Sabitlenen mesajlar: sohbetin üstündeki şerit. Tıklayınca mesaja gider, sonraki sabitlenene geçer.
+let pinIdx = 0;
+function renderPinBar(list = state.history.get(state.openChat) || []) {
+  const bar = $('#pin-bar');
+  const pins = list.filter((m) => m.pinned && !m.deleted).sort((a, b) => b.at - a.at);
+  bar.hidden = !pins.length;
+  if (!pins.length) { bar.innerHTML = ''; return; }
+  if (pinIdx >= pins.length) pinIdx = 0;
+  const m = pins[pinIdx];
+  const text = m.file ? `📎 ${m.file.title}` : m.text;
+  bar.innerHTML = `
+    <span class="pin-ic">${ic.pin}</span>
+    <button class="pin-main" data-pin-go="${esc(m.id)}" title="Mesaja git${pins.length > 1 ? ' · tıklayınca sonraki sabitlenene geçer' : ''}">
+      <b>Sabitlenen mesaj${pins.length > 1 ? ` <i>${pinIdx + 1}/${pins.length}</i>` : ''}</b>
+      <span>${esc(text.replace(/\s+/g, ' ').slice(0, 160))}</span>
+    </button>
+    ${m.pinnedBy ? `<span class="pin-by" title="Sabitleyen">${esc(m.pinnedBy)}</span>` : ''}
+    <button class="icon-btn sm" data-unpin="${esc(m.id)}" title="Sabitlemeyi kaldır (herkesten)">${ic.x}</button>`;
+}
+$('#pin-bar').addEventListener('click', (e) => {
+  const go = e.target.closest('[data-pin-go]');
+  if (go) {
+    jumpTo(go.dataset.pinGo);
+    pinIdx += 1;
+    renderPinBar();
+    return;
+  }
+  const un = e.target.closest('[data-unpin]');
+  if (un) call('chat_pin', { key: state.openChat, id: un.dataset.unpin, on: false }).catch(() => {});
+});
+
+// ── Tüm sohbetlerde arama (Mesajlar sekmesi). Sonuca tıklayınca sohbet açılır ve mesaja gidilir.
+// (gsearch durumu dosyanın başında tanımlı: renderConvs de kullanır.)
+/** Metni kaçışlayıp aranan parçaları <mark> ile işaretler. */
+function markHits(text, q) {
+  if (!q) return esc(text);
+  const re = new RegExp(reEsc(q), 'giu');
+  let out = '';
+  let last = 0;
+  for (const m of text.matchAll(re)) {
+    out += `${esc(text.slice(last, m.index))}<mark>${esc(m[0])}</mark>`;
+    last = m.index + m[0].length;
+  }
+  return out + esc(text.slice(last));
+}
+function renderSearchHits(hits) {
+  const box = $('#search-hits');
+  const active = gsearch.q.length >= 2;
+  box.hidden = !active;
+  $('#convs').hidden = active;
+  if (active) $('#convs-empty').hidden = true;
+  else { renderConvs(); return; }
+  if (!hits) { box.innerHTML = '<div class="sh-note">Aranıyor…</div>'; return; }
+  box.innerHTML = hits.length
+    ? `<div class="sh-note">${hits.length >= 80 ? 'En yeni 80 sonuç' : `${hits.length} sonuç`}</div>${hits.map((h) => {
+      const who = h.outgoing ? 'Siz' : (h.group ? h.senderName : '');
+      return `<button class="sh-row" data-key="${esc(h.key)}" data-id="${esc(h.id)}" data-name="${esc(h.name)}">
+        <span class="avatar sm" style="background:${grad(h.key)}">${h.group ? ic.users : face(h.key, h.name)}</span>
+        <span class="sh-main">
+          <span class="sh-top"><b>${esc(h.name)}</b><time>${esc(shortTime(h.at))}</time></span>
+          <span class="sh-text">${h.file ? '📎 ' : ''}${who ? `<i>${esc(who)}:</i> ` : ''}${markHits(h.snippet, gsearch.q)}</span>
+        </span>
+      </button>`;
+    }).join('')}`
+    : `<div class="empty small-empty"><h3>Sonuç yok</h3><p>“${esc(gsearch.q)}” hiçbir sohbette geçmiyor.</p></div>`;
+}
+async function runGlobalSearch() {
+  const seq = ++gsearch.seq;
+  const hits = await api.invoke('chat_search', { query: gsearch.q }).catch(() => []);
+  if (seq === gsearch.seq) renderSearchHits(hits);
+}
+$('#conv-search').addEventListener('input', (e) => {
+  gsearch.q = e.target.value.trim();
+  clearTimeout(gsearch.timer);
+  if (gsearch.q.length < 2) { gsearch.seq++; renderSearchHits([]); return; }
+  renderSearchHits(null);
+  gsearch.timer = setTimeout(runGlobalSearch, 180);
+});
+$('#conv-search').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && e.target.value) { e.preventDefault(); e.stopPropagation(); e.target.value = ''; e.target.dispatchEvent(new Event('input')); }
+});
+$('#search-hits').addEventListener('click', async (e) => {
+  const row = e.target.closest('.sh-row');
+  if (!row) return;
+  await openChat(row.dataset.key, row.dataset.name);
+  // Sohbet çizildikten sonra mesaja git.
+  requestAnimationFrame(() => jumpTo(row.dataset.id));
+});
 
 function resetChatExtras() {
+  pinIdx = 0;
   chatx.reply = null;
   chatx.edit = null;
   chatx.search = '';
@@ -5691,6 +5849,7 @@ function msgTools(m) {
   return `<div class="msg-tools">
     <button data-mt="react" title="Tepki ver">${ic.smile}</button>
     <button data-mt="reply" title="Yanıtla">${ic.reply}</button>
+    <button data-mt="pin" class="${m.pinned ? 'on' : ''}" title="${m.pinned ? 'Sabitlemeyi kaldır' : 'Sohbette sabitle (herkes görür)'}">${ic.pin}</button>
     ${own ? `<button data-mt="edit" title="Düzenle">${ic.edit}</button><button data-mt="delete" title="Herkesten sil">${ic.trash}</button>` : ''}
     <button data-copy title="Kopyala">${ic.copy}</button>
   </div>`;
@@ -5712,7 +5871,7 @@ function textMessageHtml(m, dir, first, sender, hitRe) {
       ${sender}
       <div class="bubble-row"><div class="bubble">${quote}${messageBody(m.text, state.openChat, hit ? hitRe : null)}</div>${msgTools(m)}</div>
       ${reactionsHtml(m)}
-      <div class="meta">${m.edited ? '<span class="edited">düzenlendi</span> · ' : ''}${esc(fmtTime(m.at))}${m.outgoing ? statusMeta(m) : ''}</div>
+      <div class="meta">${m.pinned ? `<span class="pin-mark" title="${esc(m.pinnedBy ? `Sabitleyen: ${m.pinnedBy}` : 'Sabitlendi')}">${ic.pin}</span>` : ''}${m.edited ? '<span class="edited">düzenlendi</span> · ' : ''}${esc(fmtTime(m.at))}${m.outgoing ? statusMeta(m) : ''}</div>
     </div>`;
 }
 
@@ -5818,6 +5977,11 @@ $('#messages').addEventListener('click', async (e) => {
   if (!m) return;
   if (t.dataset.mt === 'react') showReactPicker(t, m.id);
   if (t.dataset.mt === 'reply') startReply(m);
+  if (t.dataset.mt === 'pin') {
+    call('chat_pin', { key: state.openChat, id: m.id, on: !m.pinned })
+      .then(() => { if (!m.pinned) toast('Mesaj sabitlendi · sohbetteki herkes üstte görür', { type: 'success', timeout: 2500 }); })
+      .catch(() => {});
+  }
   if (t.dataset.mt === 'edit') startEdit(m);
   if (t.dataset.mt === 'delete') {
     const ok = await confirmDialog('Mesaj herkesten silinsin mi?', 'Mesaj sizde ve karşı tarafta "Bu mesaj silindi" olarak görünür.', 'Herkesten sil', true);
@@ -6814,15 +6978,23 @@ async function openPhone() {
     if (un) renderPhoneLists((await call('phone_unoffer', { index: Number(un.dataset.unoffer) })).offered);
     const rv = e.target.closest('[data-reveal]');
     if (rv) call('reveal_path', { path: rv.dataset.reveal }).catch(() => {});
+    const ct = e.target.closest('[data-copytext]');
+    if (ct) {
+      const item = state.phoneRecv[Number(ct.dataset.copytext)];
+      if (item?.text) navigator.clipboard.writeText(item.text).then(() => toast('Panoya kopyalandı', { type: 'success', timeout: 2000 })).catch(() => {});
+    }
   });
 }
 function renderPhoneLists(offered) {
   const recv = $('#phone-recv');
   if (!recv) return;
   recv.innerHTML = state.phoneRecv.length
-    ? state.phoneRecv.map((f) => `<div class="pl-row"><span class="pl-ic">${ic.file}</span><span class="pl-name">${esc(f.name)}</span><span class="pl-size">${fmtBytes(f.size)}</span>
-        <button class="icon-btn sm" data-reveal="${esc(f.path)}" title="Klasörde göster">${ic.reveal}</button></div>`).join('')
-    : '<div class="pl-empty">Henüz bir şey gelmedi. Dosyalar İndirilenler\\FastFiles\\Telefon klasörüne kaydedilir.</div>';
+    ? state.phoneRecv.map((f, i) => f.kind === 'text'
+      ? `<div class="pl-row text"><span class="pl-ic">${ic.clip}</span><span class="pl-name" title="${esc(f.text)}">${esc(f.text)}</span>
+          <button class="icon-btn sm" data-copytext="${i}" title="Panoya kopyala">${ic.copy}</button></div>`
+      : `<div class="pl-row"><span class="pl-ic">${ic.file}</span><span class="pl-name">${esc(f.name)}</span><span class="pl-size">${fmtBytes(f.size)}</span>
+          <button class="icon-btn sm" data-reveal="${esc(f.path)}" title="Klasörde göster">${ic.reveal}</button></div>`).join('')
+    : '<div class="pl-empty">Henüz bir şey gelmedi. Telefondan gönderilen yazılar panoya kopyalanır, dosyalar İndirilenler\\FastFiles\\Telefon klasörüne kaydedilir.</div>';
   if (offered) {
     $('#phone-offered').innerHTML = offered.length
       ? offered.map((f) => `<div class="pl-row"><span class="pl-ic">${ic.file}</span><span class="pl-name">${esc(f.name)}</span><span class="pl-size">${fmtBytes(f.size)}</span>
@@ -6836,6 +7008,12 @@ function onPhone(p) {
     state.phoneRecv = state.phoneRecv.slice(0, 50);
     renderPhoneLists();
     toast(`📱 Telefondan geldi: ${p.name}`, { type: 'success', action: 'Göster', timeout: 7000, onAction: () => call('reveal_path', { path: p.path }) });
+  } else if (p.kind === 'text') {
+    // Metin zaten arka uçta panoya kopyalandı; burada göster ve yeniden kopyalama sun.
+    state.phoneRecv.unshift({ kind: 'text', text: p.text, at: Date.now() });
+    state.phoneRecv = state.phoneRecv.slice(0, 50);
+    renderPhoneLists();
+    toast('📱 Telefondan metin geldi · panoya kopyalandı', { type: 'success', action: 'Kopyala', timeout: 7000, onAction: () => navigator.clipboard.writeText(p.text).catch(() => {}) });
   } else if (p.kind === 'connected') {
     const st = $('#phone-state');
     if (st) { st.textContent = '✓ Telefon bağlandı'; st.classList.add('ok'); }
@@ -6953,12 +7131,16 @@ async function watchScreen(session) {
   $('#sv-img').removeAttribute('src');
   $('#screen-viewer').hidden = false;
   document.body.classList.add('screen-open');
+  inkEnable(false);
   if (!T) return previewScreen(session);
   const ch = new T.core.Channel();
   ch.onmessage = (msg) => {
     if (screenState.watching?.session !== session) return;
     if (msg instanceof ArrayBuffer) showFrame(msg);
-    else if (msg && msg.width) $('#sv-info').textContent = `${msg.width} × ${msg.height}`;
+    else if (msg && msg.width) {
+      $('#sv-info').textContent = `${msg.width} × ${msg.height}`;
+      inkEnable(!!msg.ink);
+    }
   };
   try {
     await api.invoke('screen_watch', { session, onFrame: ch });
@@ -6979,6 +7161,8 @@ function closeScreenViewer(stop = true) {
   screenState.watching = null;
   if (w && stop) api.invoke('screen_watch_stop', { session: w.session }).catch(() => {});
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  setInk(false);
+  ink.strokes = [];
   $('#screen-viewer').hidden = true;
   document.body.classList.remove('screen-open');
   if (screenState.url) URL.revokeObjectURL(screenState.url);
@@ -6993,6 +7177,136 @@ $('#sv-fit').onclick = () => {
   $('#sv-fit').textContent = screenState.actual ? 'Sığdır' : 'Gerçek boyut';
 };
 $('#sv-img').addEventListener('dblclick', () => $('#sv-full').click());
+
+// ───────────── Ekrana çizim (izleyici tarafı) ─────────────
+// Kalem açıkken görüntünün üstüne çizilir; noktalar ekran oranıyla (0–10000) paylaşana gider ve
+// onun ekranında birkaç saniye görünüp solar. Burada da aynı çizgi yerel olarak çizilir.
+const INK_COLORS = ['#ff3b5c', '#ffcc00', '#22c55e', '#3b82f6', '#ffffff', '#a855f7'];
+const INK_HOLD = 3000;
+const INK_FADE = 800;
+const ink = { avail: false, on: false, color: 0, next: 1, cur: null, pend: [], timer: 0, strokes: [], raf: 0 };
+
+$('#sv-colors').innerHTML = INK_COLORS.map((c, i) =>
+  `<button role="radio" data-c="${i}" style="--c:${c}" title="Renk ${i + 1}" ${i === 0 ? 'class="on" aria-checked="true"' : 'aria-checked="false"'}></button>`).join('');
+
+function inkEnable(avail) {
+  ink.avail = avail;
+  $('#sv-ink').hidden = !avail;
+  if (!avail) setInk(false);
+}
+function setInk(on) {
+  ink.on = on && ink.avail;
+  $('#sv-pen').classList.toggle('on', ink.on);
+  $('#sv-stage').classList.toggle('inking', ink.on);
+  if (ink.on) placeInkCanvas();
+}
+/** Tuvali görüntünün tam üstüne yerleştirir. */
+function placeInkCanvas() {
+  const img = $('#sv-img');
+  const stage = $('#sv-stage');
+  const c = $('#sv-ink-canvas');
+  const r = img.getBoundingClientRect();
+  const sr = stage.getBoundingClientRect();
+  if (!r.width) return;
+  const d = window.devicePixelRatio || 1;
+  Object.assign(c.style, { left: `${r.left - sr.left + stage.scrollLeft}px`, top: `${r.top - sr.top + stage.scrollTop}px`, width: `${r.width}px`, height: `${r.height}px` });
+  if (c.width !== Math.round(r.width * d) || c.height !== Math.round(r.height * d)) {
+    c.width = Math.round(r.width * d);
+    c.height = Math.round(r.height * d);
+  }
+  inkKick();
+}
+function inkDraw() {
+  ink.raf = 0;
+  const c = $('#sv-ink-canvas');
+  const x = c.getContext('2d');
+  const now = performance.now();
+  x.setTransform(1, 0, 0, 1, 0, 0);
+  x.clearRect(0, 0, c.width, c.height);
+  ink.strokes = ink.strokes.filter((s) => s === ink.cur || now - s.at < INK_HOLD + INK_FADE);
+  for (const s of ink.strokes) {
+    const age = s === ink.cur ? 0 : now - s.at;
+    x.globalAlpha = age < INK_HOLD ? 1 : 1 - (age - INK_HOLD) / INK_FADE;
+    x.strokeStyle = INK_COLORS[s.color];
+    x.lineWidth = 4 * (window.devicePixelRatio || 1);
+    x.lineCap = 'round';
+    x.lineJoin = 'round';
+    x.beginPath();
+    s.pts.forEach(([px, py], i) => {
+      const X = (px / 10000) * c.width;
+      const Y = (py / 10000) * c.height;
+      if (i === 0) x.moveTo(X, Y); else x.lineTo(X, Y);
+    });
+    if (s.pts.length === 1) x.lineTo((s.pts[0][0] / 10000) * c.width + 0.1, (s.pts[0][1] / 10000) * c.height);
+    x.stroke();
+  }
+  x.globalAlpha = 1;
+  if (ink.strokes.length) inkKick();
+}
+function inkKick() { if (!ink.raf) ink.raf = requestAnimationFrame(inkDraw); }
+
+function inkSend(extra = {}) {
+  const w = screenState.watching;
+  if (!w || !ink.cur) return;
+  const points = ink.pend.splice(0);
+  if (!points.length && !extra.end) return;
+  api.invoke('screen_ink', { session: w.session, stroke: ink.cur.id, color: ink.cur.color, points, end: !!extra.end, clear: false }).catch(() => {});
+}
+function inkPoint(e) {
+  const r = $('#sv-ink-canvas').getBoundingClientRect();
+  const px = Math.round(Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * 10000);
+  const py = Math.round(Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)) * 10000);
+  return [px, py];
+}
+const inkCanvas = $('#sv-ink-canvas');
+inkCanvas.addEventListener('pointerdown', (e) => {
+  if (!ink.on || e.button !== 0) return;
+  e.preventDefault();
+  inkCanvas.setPointerCapture(e.pointerId);
+  const p = inkPoint(e);
+  ink.cur = { id: ink.next++, color: ink.color, pts: [p], at: performance.now() };
+  ink.strokes.push(ink.cur);
+  ink.pend = [p];
+  clearInterval(ink.timer);
+  ink.timer = setInterval(() => inkSend(), 50);
+  inkKick();
+});
+inkCanvas.addEventListener('pointermove', (e) => {
+  if (!ink.cur) return;
+  const p = inkPoint(e);
+  const last = ink.cur.pts[ink.cur.pts.length - 1];
+  if (Math.abs(p[0] - last[0]) + Math.abs(p[1] - last[1]) < 12) return;
+  ink.cur.pts.push(p);
+  ink.pend.push(p);
+  ink.cur.at = performance.now();
+  inkKick();
+});
+const inkUp = () => {
+  if (!ink.cur) return;
+  clearInterval(ink.timer);
+  inkSend({ end: true });
+  ink.cur.at = performance.now();
+  ink.cur = null;
+  inkKick();
+};
+inkCanvas.addEventListener('pointerup', inkUp);
+inkCanvas.addEventListener('pointercancel', inkUp);
+$('#sv-pen').onclick = () => setInk(!ink.on);
+$('#sv-colors').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-c]');
+  if (!b) return;
+  ink.color = Number(b.dataset.c);
+  $('#sv-colors').querySelectorAll('button').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-checked', String(x === b)); });
+  setInk(true);
+});
+$('#sv-ink-clear').onclick = () => {
+  const w = screenState.watching;
+  ink.strokes = [];
+  inkKick();
+  if (w) api.invoke('screen_ink', { session: w.session, stroke: 0, color: 0, points: [], end: true, clear: true }).catch(() => {});
+};
+$('#sv-img').addEventListener('load', () => { if (ink.on) placeInkCanvas(); });
+window.addEventListener('resize', () => { if (ink.on) placeInkCanvas(); });
 
 // ───────────────────────────── Birlikte izle (YouTube) ─────────────────────────────
 // Video ağdan geçmez: herkes videoyu kendi bilgisayarında YouTube'dan oynatır. Arka uç yalnızca
@@ -7802,6 +8116,7 @@ document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && k === 'k' && !modalKind) { e.preventDefault(); openPalette(); }
   if ((e.ctrlKey || e.metaKey) && k === 'f' && chatOpen() && !modalKind) { e.preventDefault(); openSearch(); }
   if (k === 'f' && !e.ctrlKey && !$('#screen-viewer').hidden && !e.target.closest('input, textarea')) $('#sv-full').click();
+  if (k === 'd' && !e.ctrlKey && !$('#screen-viewer').hidden && ink.avail && !e.target.closest('input, textarea')) setInk(!ink.on);
 });
 
 // Sohbet başlığındaki "Diğer" menüsü
@@ -7898,7 +8213,7 @@ function officeTransfers() {
     const fp = state.peers.find((p) => p.id === t.peerId)?.fingerprint;
     if (!fp) continue;
     const send = t.direction === 'send';
-    list.push({ id: t.id, from: send ? me : fp, to: send ? fp : me, status: t.status, done: t.done, total: t.total, speed: t.speed, title: t.title });
+    list.push({ id: t.id, from: send ? me : fp, to: send ? fp : me, status: t.status, done: t.done, total: t.total, speed: t.speed, title: t.title, files: t.fileCount });
   }
   officeState.mod.syncTransfers(list);
 }
@@ -7977,6 +8292,42 @@ async function officePickSeat(n) {
   toast(n ? `${where} artık sizin yeriniz. Diğer bilgisayarlarda da burada görüneceksiniz.` : 'Koltuktan kalktınız', { type: 'success' });
 }
 
+// ── Koltuk isteği: dolu bir koltuğa tıklanınca orada oturandan koltuğu iste.
+const seatName = (n) => officeState.mod?.seatName?.(n) || `Koltuk ${n}`;
+
+async function requestSeat(fp, n, name) {
+  try {
+    await call('seat_request', { fingerprint: fp, seat: n });
+    toast(`${name || officeName(fp)} kişisine “${seatName(n)}” koltuğu için istek gönderildi`, { type: 'success', timeout: 4000 });
+  } catch { /* toast gösterildi */ }
+}
+
+// Birinden bize koltuk isteği geldi: onay/ret. Kabul edersek kalkarız, o oturur.
+async function onSeatRequest({ fingerprint, name, seat }) {
+  const ok = await confirmDialog(
+    'Koltuk isteği',
+    `${esc(name)}, oturduğunuz “${esc(seatName(seat))}” koltuğunu istiyor. Kalkıp başka bir koltuğa geçelim mi?`,
+    'Koltuğu bırak',
+  );
+  try {
+    await call('seat_reply', { fingerprint, seat, ok });
+  } catch { /* yok say */ }
+  if (ok) {
+    // Koltuğu bırak: 0 (kendiliğinden başka boş koltuğa oturursun); istek sahibi oraya geçer.
+    await officePickSeat(0);
+    toast(`“${seatName(seat)}” koltuğunu ${esc(name)} kişisine bıraktınız`, { timeout: 4000 });
+  }
+}
+
+function onSeatReply({ name, seat, ok }) {
+  if (ok) {
+    officePickSeat(seat);
+    toast(`${esc(name)} kabul etti · “${seatName(seat)}” artık sizin`, { type: 'success', timeout: 4000 });
+  } else {
+    toast(`${esc(name)} koltuğunu bırakmak istemedi`, { timeout: 4000 });
+  }
+}
+
 async function openOffice() {
   if (gamesOpen()) closeGames();
   closeEmoji();
@@ -7991,6 +8342,7 @@ async function openOffice() {
       officeState.mod ||= createOffice($('#office-stage'), {
         onPerson: (fp) => { closeOffice(); openChat(fp, officeName(fp)); },
         onSeat: (n) => officePickSeat(n),
+        onSeatRequest: (fp, n, name) => requestSeat(fp, n, name),
       });
     } catch (e) {
       officeState.failed = true;
@@ -8184,51 +8536,627 @@ async function refreshSnapshot() {
   return snap;
 }
 
+// ───────────────────────────── Geliştirme kutusu ─────────────────────────────
+// Herkes bir sonraki sürüm için fikir ya da hata yazar; yazılanlar ağdaki herkese, yazarın
+// adıyla görünür (arka uç: node/feedback.rs). Pencere bunu gönderimden önce açıkça söyler.
+
+const FB_SEEN_KEY = 'ff-feedback-seen';     // en son görülen kaydın zamanı (rozet için)
+const FB_ACK_KEY = 'ff-feedback-public-ok'; // "herkes görecek" uyarısı onaylandı mı
+const FB_MAX = 1000;
+const FB_KINDS = {
+  idea: { label: 'Fikir / istek', short: 'Fikir', emoji: '💡', ph: 'Ör. Sohbette mesajları sabitleyebilmek istiyorum, çünkü…' },
+  bug: { label: 'Hata', short: 'Hata', emoji: '🐞', ph: 'Ne yaptınız, ne oldu, ne olmasını beklerdiniz? Ör. Klasör gönderirken %90\'da takılıyor…' },
+};
+// Yayıncının koyduğu durumlar (imzalı; yalnızca yayıncının bilgisayarında değiştirilebilir).
+const FB_STATUS = {
+  planned: { label: 'Planlandı', emoji: '🗓️' },
+  doing: { label: 'Yapılıyor', emoji: '🔨' },
+  done: { label: 'Yapıldı', emoji: '✅' },
+  declined: { label: 'Yapılmayacak', emoji: '🚫' },
+};
+state.feedback = [];
+state.feedbackMeta = { publisher: false, system: '' };
+const fbUi = { kind: 'idea', filter: 'all', sort: 'new', draft: '', withSystem: true };
+
+function fbAgo(ms) {
+  const d = Date.now() - ms;
+  if (d < 60e3) return 'az önce';
+  if (d < 3600e3) return `${Math.round(d / 60e3)} dk önce`;
+  if (d < 86400e3) return `${Math.round(d / 3600e3)} sa önce`;
+  if (d < 7 * 86400e3) return `${Math.round(d / 86400e3)} gün önce`;
+  return new Date(ms).toLocaleDateString('tr-TR', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+function fbSeenAt() {
+  try { return Number(localStorage.getItem(FB_SEEN_KEY)) || 0; } catch { return 0; }
+}
+
+function renderFeedbackBadge() {
+  const seen = fbSeenAt();
+  const fresh = state.feedback.filter((f) => !f.mine && f.createdAt > seen).length;
+  const b = $('#feedback-badge');
+  b.hidden = fresh === 0;
+  b.textContent = fresh > 99 ? '99+' : fresh;
+}
+
+function markFeedbackSeen() {
+  const latest = Math.max(0, ...state.feedback.map((f) => f.createdAt));
+  if (latest > fbSeenAt()) try { localStorage.setItem(FB_SEEN_KEY, String(latest)); } catch { /* yok say */ }
+  renderFeedbackBadge();
+}
+
+function onFeedback(list) {
+  state.feedback = list || [];
+  renderFeedbackBadge();
+  if (modalKind === 'feedback') { renderFeedbackList(); markFeedbackSeen(); }
+}
+
+/** Kendi isteğimiz yapıldı (yayıncı "yapıldı" dedi). */
+function onFeedbackDone({ text, version }) {
+  toast(`🎉 İsteğiniz ${version ? `v${version} sürümünde ` : ''}yapıldı: ${text}`, { type: 'success', timeout: 10000, action: 'Gör', onAction: () => openFeedback() });
+}
+
+function fbStatusChip(f) {
+  const s = FB_STATUS[f.status];
+  if (!s) return '';
+  const label = f.status === 'done' && f.statusVersion ? `v${f.statusVersion} sürümünde geldi` : s.label;
+  return `<span class="gk-status ${esc(f.status)}">${s.emoji} ${esc(label)}</span>`;
+}
+
+/** (Yalnızca yayıncı) durum seçici. "Yapıldı" için sürüm kutusu da görünür. */
+function fbAdminRow(f) {
+  if (!state.feedbackMeta.publisher) return '';
+  const ver = f.statusVersion || RELEASE_NOTES[0]?.version || '';
+  return `<div class="gk-admin" data-admin="${esc(f.id)}">
+    <span class="muted">Yayıncı:</span>
+    <select class="input gk-st-select">
+      <option value="" ${!f.status ? 'selected' : ''}>Durum yok</option>
+      ${Object.entries(FB_STATUS).map(([k, s]) => `<option value="${k}" ${f.status === k ? 'selected' : ''}>${s.emoji} ${esc(s.label)}</option>`).join('')}
+    </select>
+    <input class="input gk-st-ver" value="${esc(ver)}" placeholder="1.15.0" title="Yapıldıysa hangi sürümde geldi" ${f.status === 'done' ? '' : 'hidden'} />
+  </div>`;
+}
+
+function fbCard(f) {
+  const k = FB_KINDS[f.kind] || FB_KINDS.idea;
+  const who = f.mine ? 'Siz' : f.authorName;
+  const n = f.voters?.length || 0;
+  const voterNames = (f.voters || []).map((fp) => (fp === myFp() ? 'Siz' : officeName(fp))).join(', ');
+  const voteTitle = f.mine ? 'Kendi yazdığınıza oy veremezsiniz' : f.myVote ? 'Oyunuzu geri alın' : 'Ben de istiyorum (+1)';
+  return `
+    <article class="gk-item ${esc(f.kind)} ${f.status ? `st-${esc(f.status)}` : ''}" data-id="${esc(f.id)}">
+      <span class="avatar xs" style="background:${grad(f.author)}">${face(f.author, f.authorName)}</span>
+      <div class="gk-body">
+        <div class="gk-meta">
+          <b>${esc(who)}</b>
+          <span class="gk-kind ${esc(f.kind)}">${k.emoji} ${esc(k.short)}</span>
+          ${fbStatusChip(f)}
+          <span class="muted">${esc(fbAgo(f.createdAt))}${f.appVersion ? ` · v${esc(f.appVersion)}` : ''}${f.system ? ` · ${esc(f.system)}` : ''}</span>
+          ${f.mine ? `<span class="gk-reach muted" title="Kaydınızı alan bilgisayar sayısı">${ic.users}${f.delivered}</span>
+            <button class="icon-btn sm gk-del" data-del="${esc(f.id)}" title="Herkesten sil">${ic.trash}</button>` : ''}
+        </div>
+        <p class="gk-text">${esc(f.text)}</p>
+        ${fbAdminRow(f)}
+      </div>
+      <button class="gk-vote ${f.myVote ? 'on' : ''}" data-vote="${esc(f.id)}" ${f.mine ? 'disabled' : ''}
+        title="${esc(voteTitle)}${voterNames ? ` · ${esc(voterNames)}` : ''}">
+        <span aria-hidden="true">👍</span><b>${n}</b>
+      </button>
+    </article>`;
+}
+
+function renderFeedbackList() {
+  const root = $('#gk-list');
+  if (!root) return;
+  const all = state.feedback;
+  const count = (fn) => all.filter(fn).length;
+  const filters = [
+    ['all', 'Tümü', all.length],
+    ['idea', '💡 Fikirler', count((f) => f.kind === 'idea')],
+    ['bug', '🐞 Hatalar', count((f) => f.kind === 'bug')],
+    ['done', '✅ Yapılanlar', count((f) => f.status === 'done')],
+    ['mine', 'Benimkiler', count((f) => f.mine)],
+  ];
+  $('#gk-filters').innerHTML = filters.map(([key, label, n]) =>
+    `<button class="${fbUi.filter === key ? 'on' : ''}" data-filter="${key}">${label} <i>${n}</i></button>`).join('');
+  $('#gk-sort').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.sort === fbUi.sort));
+  const match = (f) => {
+    if (fbUi.filter === 'all') return true;
+    if (fbUi.filter === 'mine') return f.mine;
+    if (fbUi.filter === 'done') return f.status === 'done';
+    return f.kind === fbUi.filter;
+  };
+  const shown = all.filter(match);
+  if (fbUi.sort === 'top') shown.sort((a, b) => (b.voters?.length || 0) - (a.voters?.length || 0) || b.createdAt - a.createdAt);
+  root.innerHTML = shown.length ? shown.map(fbCard).join('') : `
+    <div class="gk-empty">
+      <div class="gk-empty-art" aria-hidden="true">${fbUi.filter === 'bug' ? '🐞' : fbUi.filter === 'done' ? '✅' : '💡'}</div>
+      <b>${all.length ? 'Bu filtrede kayıt yok' : 'Henüz kimse yazmadı'}</b>
+      <span class="muted small">${all.length ? 'Başka bir filtre seçin.' : 'İlk fikri siz yazın; ağdaki herkes görecek.'}</span>
+    </div>`;
+}
+
+function renderSystemRow(m) {
+  const row = m.querySelector('#gk-sys-row');
+  row.hidden = fbUi.kind !== 'bug';
+  m.querySelector('#gk-sys-label').textContent = `v${state.update?.current || RELEASE_NOTES[0]?.version || '?'}${state.feedbackMeta.system ? ` · ${state.feedbackMeta.system}` : ''}`;
+}
+
+function openFeedback() {
+  let acked = false;
+  try { acked = localStorage.getItem(FB_ACK_KEY) === '1'; } catch { /* yok say */ }
+  // Yayıncı mı, sistem bilgisi: bir kez sorulur, gelince liste yeniden çizilir.
+  api.invoke('feedback_meta').then((meta) => {
+    state.feedbackMeta = meta || state.feedbackMeta;
+    if (modalKind === 'feedback') { renderFeedbackList(); renderSystemRow($('#modal-root .modal')); }
+  }).catch(() => {});
+  const m = openModal('feedback', `
+    <div class="gk-head">
+      <div class="modal-icon gk-icon">💡</div>
+      <div>
+        <h3>Geliştirme kutusu</h3>
+        <p class="lead">Bir sonraki sürümde ne olsun, ne düzelsin? Yazın, herkes görsün.</p>
+      </div>
+    </div>
+    <div class="gk-public" role="note">
+      <span class="gk-public-ic" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></span>
+      <div><b>Herkese açıktır.</b> Yazdıklarınız ağdaki <b>tüm FastFiles kullanıcılarına adınızla birlikte</b> görünür.
+        Şifre, kişisel bilgi ya da gizli iş bilgisi yazmayın.</div>
+    </div>
+    <div class="gk-compose">
+      <div class="seg gk-kinds" role="tablist">${Object.entries(FB_KINDS).map(([key, k]) =>
+        `<button class="${fbUi.kind === key ? 'on' : ''}" data-kind="${key}">${k.emoji} ${esc(k.label)}</button>`).join('')}</div>
+      <textarea class="input gk-input" id="gk-text" rows="3" maxlength="${FB_MAX}" placeholder="${esc(FB_KINDS[fbUi.kind].ph)}">${esc(fbUi.draft)}</textarea>
+      <label class="check small gk-sys" id="gk-sys-row" hidden>
+        <input type="checkbox" id="gk-sys" ${fbUi.withSystem ? 'checked' : ''} />
+        Sürüm ve sistem bilgisini ekle <span class="muted" id="gk-sys-label"></span>
+      </label>
+      <div class="gk-compose-foot">
+        <label class="check small gk-ack" ${acked ? 'hidden' : ''}><input type="checkbox" id="gk-ack" /> Yazdıklarımı herkesin göreceğini anladım</label>
+        <span class="spacer"></span>
+        <span class="gk-count muted small" id="gk-count">0 / ${FB_MAX}</span>
+        <button class="btn" id="gk-send">Herkese gönder</button>
+      </div>
+      <div class="err" id="gk-err"></div>
+    </div>
+    <div class="gk-list-head">
+      <div class="seg gk-filters" id="gk-filters"></div>
+      <div class="seg gk-sort" id="gk-sort" title="Sıralama">
+        <button data-sort="new">En yeni</button><button data-sort="top">👍 En çok istenen</button>
+      </div>
+    </div>
+    <div class="gk-list" id="gk-list"></div>
+    <div class="foot"><button class="btn ghost" data-close>Kapat</button></div>`);
+
+  const ta = m.querySelector('#gk-text');
+  const count = () => {
+    const n = ta.value.length;
+    m.querySelector('#gk-count').textContent = `${n} / ${FB_MAX}`;
+    m.querySelector('#gk-count').classList.toggle('warn', n > FB_MAX * 0.9);
+  };
+  ta.addEventListener('input', () => { fbUi.draft = ta.value; count(); m.querySelector('#gk-err').textContent = ''; });
+  count();
+  renderSystemRow(m);
+  setTimeout(() => ta.focus(), 30);
+  m.querySelector('#gk-ack').addEventListener('change', () => { m.querySelector('#gk-err').textContent = ''; });
+  m.querySelector('#gk-sys').addEventListener('change', (e) => { fbUi.withSystem = e.target.checked; });
+
+  m.querySelector('.gk-kinds').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-kind]');
+    if (!b) return;
+    fbUi.kind = b.dataset.kind;
+    m.querySelectorAll('.gk-kinds button').forEach((x) => x.classList.toggle('on', x === b));
+    ta.placeholder = FB_KINDS[fbUi.kind].ph;
+    renderSystemRow(m);
+    ta.focus();
+  });
+  m.querySelector('#gk-filters').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-filter]');
+    if (!b) return;
+    fbUi.filter = b.dataset.filter;
+    renderFeedbackList();
+  });
+  m.querySelector('#gk-sort').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-sort]');
+    if (!b) return;
+    fbUi.sort = b.dataset.sort;
+    renderFeedbackList();
+  });
+  const list = m.querySelector('#gk-list');
+  list.addEventListener('click', async (e) => {
+    const v = e.target.closest('[data-vote]');
+    if (v && !v.disabled) {
+      const f = state.feedback.find((x) => x.id === v.dataset.vote);
+      if (f) await call('feedback_vote', { id: f.id, on: !f.myVote }).catch(() => {});
+      return;
+    }
+    const d = e.target.closest('[data-del]');
+    if (!d) return;
+    // Onay penceresi bu pencerenin yerine açılır; sonra geri dönülür (taslak korunur).
+    const ok = await confirmDialog('Kayıt herkesten silinsin mi?', 'Kayıt ağdaki tüm bilgisayarlardan kalkar.', 'Herkesten sil', true);
+    if (ok) await call('feedback_delete', { id: d.dataset.del }).catch(() => {});
+    openFeedback();
+  });
+  // Yayıncı: durum ve sürüm.
+  const setStatus = async (row) => {
+    const status = row.querySelector('.gk-st-select').value;
+    const ver = row.querySelector('.gk-st-ver');
+    ver.hidden = status !== 'done';
+    await call('feedback_set_status', { id: row.dataset.admin, status, version: status === 'done' ? ver.value.trim() : '' }).catch(() => {});
+  };
+  list.addEventListener('change', (e) => {
+    const row = e.target.closest('[data-admin]');
+    if (row && (e.target.matches('.gk-st-select') || e.target.matches('.gk-st-ver'))) setStatus(row);
+  });
+
+  const send = async () => {
+    const err = m.querySelector('#gk-err');
+    const text = ta.value.trim();
+    if (text.length < 5) { err.textContent = 'Biraz daha ayrıntı yazın'; ta.focus(); return; }
+    const ack = m.querySelector('#gk-ack');
+    if (!acked && !ack.checked) {
+      err.textContent = 'Göndermeden önce herkesin göreceğini onaylayın';
+      m.querySelector('.gk-ack').classList.remove('shake');
+      void m.offsetWidth;
+      m.querySelector('.gk-ack').classList.add('shake');
+      return;
+    }
+    const btn = m.querySelector('#gk-send');
+    btn.disabled = true;
+    try {
+      const f = await api.invoke('feedback_create', { kind: fbUi.kind, text, includeSystem: fbUi.withSystem });
+      if (!acked) { acked = true; try { localStorage.setItem(FB_ACK_KEY, '1'); } catch { /* yok say */ } m.querySelector('.gk-ack').hidden = true; }
+      if (!state.feedback.some((x) => x.id === f.id)) state.feedback = [f, ...state.feedback];
+      ta.value = ''; fbUi.draft = ''; count(); err.textContent = '';
+      if (!['all', 'mine', f.kind].includes(fbUi.filter)) fbUi.filter = 'all';
+      renderFeedbackList();
+      toast('Gönderildi · ağdaki herkes görecek', { type: 'success' });
+    } catch (e) {
+      err.textContent = String(e);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  m.querySelector('#gk-send').onclick = send;
+  ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
+  m.querySelector('[data-close]').onclick = closeModal;
+
+  renderFeedbackList();
+  markFeedbackSeen();
+}
+$('#btn-feedback').onclick = () => openFeedback();
+
 // ───────────────────────────── Sürüm notları ─────────────────────────────
 // Güncellemeden sonraki ilk açılışta bir kez gösterilir; Ayarlar → "Yenilikler" ile yeniden açılır.
 
+// Notlar artık görsellerle anlatılır: her madde bir çizim (NOTE_ART), kısa bir başlık ve tek
+// satırlık açıklamadır. Uzun paragraf yazılmaz. Yeni sürümde:
+//   { tag: 'new' | 'better' | 'fix', art: '<NOTE_ART anahtarı>', title: '2–3 kelime', text: 'tek kısa cümle' }
+// Gerçek ekran görüntüsü kullanmak için `img: 'notes/1.14.0-kutu.png'` verilir (dosya ui/notes/
+// altına konur, 16:9 önerilir); `img` varsa çizim yerine o gösterilir.
+
+/** Sürüm notu çizimleri (160×90). Renkler temadan gelir: .s yüzey, .a vurgu, .as açık vurgu,
+ *  .m gri, .al vurgu çizgi, .ml gri çizgi, .ok yeşil, .no kırmızı. */
+const NOTE_ART = {
+  feedback: `
+    <rect class="s" x="12" y="16" width="52" height="24" rx="8"/><rect class="m" x="20" y="24" width="32" height="3.5" rx="1.75"/><rect class="m" x="20" y="30.5" width="22" height="3.5" rx="1.75"/>
+    <rect class="s" x="96" y="50" width="52" height="24" rx="8"/><rect class="m" x="104" y="58" width="34" height="3.5" rx="1.75"/><rect class="m" x="104" y="64.5" width="20" height="3.5" rx="1.75"/>
+    <circle class="as" cx="80" cy="42" r="22"/>
+    <path class="a" d="M80 24a12 12 0 0 0-7.2 21.6c1.2 1 2 2.4 2 4V52h10.4v-2.4c0-1.6.8-3 2-4A12 12 0 0 0 80 24z"/>
+    <rect class="a" x="75" y="54.5" width="10" height="3" rx="1.5"/><rect class="a" x="76.5" y="59.5" width="7" height="3" rx="1.5"/>
+    <path class="al" d="M80 14v4M98 22l-3 3M62 22l3 3"/>
+    <circle class="ok" cx="22" cy="58" r="7"/><circle class="a" cx="138" cy="24" r="7"/><circle class="m" cx="40" cy="70" r="5"/>`,
+  seat: `
+    <rect class="as" x="10" y="62" width="140" height="8" rx="4"/>
+    <g><rect class="s" x="26" y="24" width="30" height="26" rx="7"/><rect class="s" x="22" y="48" width="38" height="9" rx="4"/><rect class="m" x="39" y="57" width="4" height="7"/><circle class="m" cx="41" cy="17" r="7"/></g>
+    <g><rect class="a" x="104" y="24" width="30" height="26" rx="7"/><rect class="a" x="100" y="48" width="38" height="9" rx="4"/><rect class="m" x="117" y="57" width="4" height="7"/><circle class="ok" cx="119" cy="17" r="7"/></g>
+    <path class="al" d="M66 30q14-12 28 0M90 26l4 4-5 2M94 46q-14 12-28 0M70 50l-4-4 5-2"/>`,
+  phoneText: `
+    <rect class="s" x="16" y="12" width="34" height="66" rx="7"/><rect class="as" x="21" y="20" width="24" height="44" rx="3"/>
+    <rect class="a" x="24" y="32" width="18" height="10" rx="3"/><rect class="m" x="29" y="70" width="8" height="2.5" rx="1.25"/>
+    <path class="al" d="M56 45h30M80 39l6 6-6 6" stroke-dasharray="4 4"/>
+    <rect class="s" x="94" y="22" width="56" height="38" rx="4"/><rect class="m" x="88" y="62" width="68" height="5" rx="2.5"/>
+    <rect class="a" x="110" y="30" width="24" height="24" rx="4"/><rect class="s" x="116" y="27" width="12" height="6" rx="2"/><path class="ml" d="M115 40h14M115 46h9" style="stroke:#fff"/>`,
+  visualNotes: `
+    <rect class="s" x="14" y="18" width="40" height="54" rx="6"/><rect class="as" x="18" y="22" width="32" height="22" rx="3"/><circle class="a" cx="28" cy="31" r="5"/><rect class="m" x="18" y="50" width="24" height="3.5" rx="1.75"/><rect class="m" x="18" y="57" width="16" height="3.5" rx="1.75"/>
+    <rect class="s" x="60" y="12" width="40" height="60" rx="6"/><rect class="a" x="64" y="16" width="32" height="26" rx="3"/><path d="M68 38l8-9 6 6 4-4 6 7z" fill="#fff" opacity=".8"/><rect class="m" x="64" y="48" width="26" height="3.5" rx="1.75"/><rect class="m" x="64" y="55" width="18" height="3.5" rx="1.75"/>
+    <rect class="s" x="106" y="18" width="40" height="54" rx="6"/><rect class="as" x="110" y="22" width="32" height="22" rx="3"/><path class="al" d="M118 33l4 4 8-8"/><rect class="m" x="110" y="50" width="22" height="3.5" rx="1.75"/><rect class="m" x="110" y="57" width="14" height="3.5" rx="1.75"/>`,
+  composer: `
+    <rect class="s" x="12" y="20" width="136" height="50" rx="10"/>
+    <rect class="as" x="20" y="34" width="96" height="22" rx="8"/><rect class="m" x="28" y="43" width="44" height="4" rx="2"/>
+    <circle class="a" cx="132" cy="45" r="11"/><path d="M127 45h9M132.5 41l4 4-4 4" stroke="#fff" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <path class="al" d="M12 30h-6M12 60h-6M154 30h-6M154 60h-6" stroke-dasharray="2 3"/>`,
+  pin: `
+    <rect class="s" x="22" y="10" width="116" height="72" rx="8"/>
+    <rect class="as" x="28" y="16" width="104" height="16" rx="5"/><path class="a" d="M36 19h7l-1 4 3 3h-11l3-3z"/><rect class="a" x="39.3" y="26" width="1.6" height="4"/>
+    <rect class="a" x="50" y="21" width="64" height="4" rx="2"/>
+    <rect class="as" x="32" y="40" width="58" height="12" rx="6"/><rect class="a" x="70" y="56" width="58" height="12" rx="6"/><rect class="as" x="32" y="72" width="40" height="6" rx="3"/>
+    <path class="al" d="M80 32v4" stroke-dasharray="2 2"/>`,
+  search: `
+    <rect class="s" x="12" y="14" width="88" height="62" rx="8"/>
+    <rect class="as" x="20" y="24" width="56" height="9" rx="4.5"/><rect class="as" x="20" y="40" width="44" height="9" rx="4.5"/><rect class="a" x="20" y="56" width="64" height="9" rx="4.5"/>
+    <circle class="s" cx="112" cy="42" r="22" style="stroke-width:4;stroke:var(--accent)"/><circle class="as" cx="112" cy="42" r="15"/>
+    <path class="al" d="M128 58l16 16" style="stroke-width:6"/>
+    <rect class="a" x="103" y="39" width="18" height="6" rx="3"/>`,
+  office: `
+    <rect class="s" x="10" y="10" width="140" height="70" rx="6"/>
+    <path class="ml" d="M10 32h46V10M104 10v22h46"/>
+    <rect class="as" x="70" y="42" width="66" height="12" rx="3"/><rect class="as" x="70" y="62" width="66" height="12" rx="3"/><rect class="as" x="18" y="46" width="32" height="22" rx="11"/>
+    <circle class="a" cx="80" cy="38" r="3.5"/><circle class="a" cx="96" cy="38" r="3.5"/><circle class="ok" cx="112" cy="38" r="3.5"/><circle class="a" cx="128" cy="38" r="3.5"/>
+    <circle class="a" cx="80" cy="58" r="3.5"/><circle class="m" cx="96" cy="58" r="3.5"/><circle class="a" cx="112" cy="58" r="3.5"/>`,
+  offlineMsg: `
+    <rect class="s" x="22" y="22" width="78" height="52" rx="7"/><path class="al" d="M24 26l37 26 37-26"/>
+    <circle class="as" cx="112" cy="32" r="20"/><circle class="s" cx="112" cy="32" r="14"/><path class="al" d="M112 24v8l5 4"/>
+    <path class="al" d="M118 66h26M138 60l6 6-6 6" stroke-dasharray="3 3"/>`,
+  contacts: `
+    <rect class="s" x="14" y="20" width="62" height="50" rx="9"/><circle class="a" cx="45" cy="38" r="9"/><rect class="m" x="30" y="53" width="30" height="4" rx="2"/><circle class="ok" cx="66" cy="28" r="4"/>
+    <rect class="s" x="84" y="20" width="62" height="50" rx="9" opacity=".75"/><circle class="m" cx="115" cy="38" r="9"/><rect class="m" x="100" y="53" width="30" height="4" rx="2"/>
+    <circle class="s" cx="136" cy="28" r="6"/><path class="ml" d="M136 25v3l2 1.5"/>`,
+  favorites: `
+    <rect class="s" x="16" y="44" width="40" height="30" rx="7"/><circle class="m" cx="36" cy="56" r="6"/>
+    <rect class="s" x="104" y="44" width="40" height="30" rx="7"/><circle class="m" cx="124" cy="56" r="6"/>
+    <rect class="s" x="58" y="34" width="44" height="40" rx="8"/><circle class="a" cx="80" cy="50" r="8"/><rect class="m" x="68" y="62" width="24" height="4" rx="2"/>
+    <path class="a" d="m80 6 4.6 9.4 10.4 1.5-7.5 7.3 1.8 10.3L80 29.6l-9.3 4.9 1.8-10.3-7.5-7.3 10.4-1.5z"/>`,
+  screenShare: `
+    <rect class="s" x="46" y="12" width="68" height="44" rx="5"/><rect class="as" x="51" y="17" width="58" height="34" rx="2"/><path class="a" d="M74 26v16l14-8z"/><rect class="m" x="72" y="58" width="16" height="6"/>
+    <g><circle class="a" cx="22" cy="72" r="8"/><circle class="ok" cx="56" cy="78" r="8"/><circle class="a" cx="104" cy="78" r="8"/><circle class="a" cx="138" cy="72" r="8"/></g>
+    <path class="al" d="M28 64l18-12M58 70l10-8M102 70l-10-8M132 64l-18-12" stroke-dasharray="3 3"/>`,
+  autostart: `
+    <rect class="s" x="10" y="58" width="140" height="20" rx="5"/><rect class="m" x="16" y="64" width="8" height="8" rx="2"/><rect class="m" x="28" y="64" width="8" height="8" rx="2"/>
+    <rect class="a" x="120" y="62" width="12" height="12" rx="3"/><circle class="ok" cx="131" cy="63" r="3"/>
+    <circle class="as" cx="80" cy="30" r="20"/><path class="al" d="M80 18v12M72 23a11 11 0 1 0 16 0" style="stroke-width:3.2"/>
+    <path class="al" d="M100 38q18 6 22 20" stroke-dasharray="3 3"/>`,
+  uiRefresh: `
+    <circle class="a" cx="34" cy="45" r="16"/><circle class="ok" cx="66" cy="45" r="16" opacity=".85"/><circle cx="98" cy="45" r="16" fill="#e8743b" opacity=".85"/><circle cx="130" cy="45" r="16" fill="#d64f8a" opacity=".85"/>
+    <path class="ml" d="M18 74h124" stroke-dasharray="2 4"/>`,
+  imagesFolder: `
+    <path class="as" d="M20 26a6 6 0 0 1 6-6h26l8 8h56a6 6 0 0 1 6 6v36a6 6 0 0 1-6 6H26a6 6 0 0 1-6-6z"/>
+    <rect class="s" x="48" y="34" width="44" height="34" rx="4"/><circle class="a" cx="60" cy="45" r="4.5"/><path class="a" d="M52 64l12-12 8 8 6-6 10 10z"/>
+    <circle class="a" cx="122" cy="34" r="9"/><path d="M118 34l3 3 5-6" stroke="#fff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>`,
+  windowSize: `
+    <rect class="s" x="30" y="18" width="100" height="56" rx="6"/><rect class="as" x="30" y="18" width="100" height="10" rx="5"/>
+    <circle class="no" cx="38" cy="23" r="2"/><circle class="m" cx="45" cy="23" r="2"/><circle class="ok" cx="52" cy="23" r="2"/>
+    <rect class="as" x="38" y="34" width="40" height="32" rx="3"/><rect class="as" x="84" y="34" width="38" height="14" rx="3"/><rect class="as" x="84" y="52" width="38" height="14" rx="3"/>
+    <path class="al" d="M12 46h12M18 40l-6 6 6 6M148 46h-12M142 40l6 6-6 6"/>`,
+  msgQueue: `
+    <rect class="s" x="14" y="24" width="40" height="16" rx="8"/><rect class="s" x="14" y="46" width="52" height="16" rx="8"/>
+    <rect class="a" x="96" y="24" width="50" height="16" rx="8"/><rect class="a" x="96" y="46" width="40" height="16" rx="8"/>
+    <path class="al" d="M62 32h26M82 26l6 6-6 6"/><path class="al" d="M74 54h14M82 48l6 6-6 6"/>
+    <path class="ml" d="M30 70a10 10 0 1 0 0-.1M24 66l6 4-2 6"/>`,
+  shield: `
+    <path class="as" d="M80 12l30 11v20c0 18-13 29-30 35-17-6-30-17-30-35V23z"/>
+    <path class="a" d="M80 20l22 8v15c0 13-9 21-22 26-13-5-22-13-22-26V28z"/>
+    <path d="M70 45l7 7 14-14" stroke="#fff" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle class="m" cx="28" cy="40" r="6"/><circle class="m" cx="132" cy="40" r="6"/><path class="ml" d="M34 40h10M126 40h-10" stroke-dasharray="2 3"/>`,
+};
+
+const NOTE_TAGS = {
+  new: { label: 'Yeni', plural: 'yeni' },
+  better: { label: 'İyileştirme', plural: 'iyileştirme' },
+  fix: { label: 'Düzeltme', plural: 'düzeltme' },
+};
+
 const RELEASE_NOTES = [
+  {
+    version: '1.14.0',
+    date: '4 Aralık 2026',
+    items: [
+      { tag: 'new', art: 'feedback', title: 'Geliştirme kutusu', text: 'Fikrini yaz, 👍 ile destekle, durumunu takip et.',
+        spot: { el: '#btn-feedback', text: 'Fikir ve hataları buraya yazın. Başkalarının isteklerine 👍 verin; yapılınca size haber gelir.' } },
+      { tag: 'new', art: 'pin', title: 'Mesaj sabitleme', text: 'Önemli mesajı sohbetin üstüne sabitle.' },
+      { tag: 'new', art: 'search', title: 'Tüm sohbetlerde ara', text: 'Bir kelimeyle bütün sohbetlerde bul.',
+        spot: { el: '#conv-search-wrap', tab: 'chats', text: 'Bir kelime yazın; bütün sohbetlerdeki mesajlar ve dosya adları aranır.' } },
+      { tag: 'new', art: 'seat', title: 'Koltuk isteme', text: 'Dolu koltuğa tıkla, "bana bırakır mısın?" diye sor.',
+        spot: { el: '#btn-office', text: 'Ofiste "Koltuğumu seç" deyip dolu bir koltuğa tıklayın: oturan kişiye istek gider.' } },
+      { tag: 'new', art: 'phoneText', title: 'Telefondan yazı', text: 'Telefondaki linki gönder, bilgisayarda panoya düşsün.',
+        spot: { el: '#btn-phone', text: 'QR kodu okutun; telefondan gönderdiğiniz yazı bilgisayarda panoya kopyalanır.' } },
+      { tag: 'better', art: 'visualNotes', title: 'Görselli notlar', text: 'Yenilikler kartlarla; yeni düğmeler ekranda gösterilir.' },
+      { tag: 'fix', art: 'composer', title: 'Mesaj kutusu', text: 'Her boyutta düzgün; araçlar kutunun içinde.' },
+    ],
+  },
   {
     version: '1.13.0',
     date: '24 Kasım 2026',
-    sections: [
-      ['Yeni özellikler', [
-        ['Ofis planı', 'Sanal ofis, ofisimizin gerçek kat planına göre yeniden oluşturulmuştur. Patron ve yönetici odaları, duvar masası, üç çalışma masası, yemek masası, giriş ve mutfak kapıları ile balkon gerçek konumlarında gösterilmektedir. Koltuk sayısı 7\'den 20\'ye çıkarılmış, daha önce seçilmiş koltuklar korunmuştur.'],
-        ['Çevrimdışı kişilere mesaj ve dosya', 'FastFiles\'ı kapalı olan kişilere mesaj yazılabilir ve dosya bırakılabilir. Gönderiler, alıcı uygulamayı açtığında (3 gün içinde) otomatik olarak iletilir. Gönderim sırasında kişinin çevrimdışı olduğu ayrıca bildirilir.'],
-        ['Kalıcı kişi listesi', 'Uygulamayı kapatan kişiler ana ekrandan kaldırılmaz; "Çevrimdışı" durumu ve son görülme zamanıyla listelenmeye devam eder.'],
-        ['Favoriler', 'En sık mesajlaşılan ve dosya paylaşılan kişiler ana ekranın üst bölümünde gösterilir. Kişiler, kartlarındaki yıldız simgesiyle favorilere elle de eklenebilir.'],
-        ['Ekran paylaşımı', 'Ekran paylaşımı üst çubuğa taşınmıştır. Paylaşım için birden fazla kişi seçilebilir; seçilen kişilerin tamamı ekranı eşzamanlı olarak izleyebilir.'],
-        ['Otomatik başlatma', 'Windows oturumu açıldığında FastFiles sistem tepsisinde otomatik olarak başlatılır. Bu ayar Ayarlar bölümünden kapatılabilir.'],
-      ]],
-      ['İyileştirmeler', [
-        ['Arayüz', 'Uygulamanın görsel tasarımı yenilenmiş; renkler, yazı düzeni ve animasyonlar güncellenmiştir.'],
-        ['Düzenli indirme klasörü', 'Sohbet üzerinden gelen resimler, "İndirilenler\\FastFiles\\Resimler" altında gönderen kişinin adını taşıyan klasörde saklanır.'],
-        ['Pencere boyutları', 'Küçük pencere ve tam ekran kullanımında görülen taşma ve hizalama sorunları giderilmiştir.'],
-      ]],
-      ['Hata düzeltmeleri ve güvenlik', [
-        ['Mesaj iletimi', 'Bağlantının koptuğu anda gönderilen mesajların kaybolması önlenmiştir; bu mesajlar sıraya alınarak yeniden iletilir. Bekleyen mesajların alıcıya karışık sırayla ulaşması sorunu giderilmiştir.'],
-        ['Kişi doğrulama', 'Ağ üzerinden gelen doğrulanmamış cihaz kayıtlarının kalıcı kişi listesine eklenmesi engellenmiştir.'],
-      ]],
+    items: [
+      { tag: 'new', art: 'office', title: 'Gerçek ofis planı', text: 'Sanal ofis gerçek kat planında; 20 koltuk.' },
+      { tag: 'new', art: 'offlineMsg', title: 'Çevrimdışına mesaj', text: 'Kapalı kişiye yaz ya da dosya bırak; açınca ulaşır.' },
+      { tag: 'new', art: 'contacts', title: 'Kalıcı kişiler', text: 'Kapatan kişi kaybolmaz, "çevrimdışı" görünür.' },
+      { tag: 'new', art: 'favorites', title: 'Favoriler', text: 'En çok çalıştıkların en üstte.' },
+      { tag: 'new', art: 'screenShare', title: 'Çoklu izleme', text: 'Ekranını aynı anda birden fazla kişi izler.' },
+      { tag: 'new', art: 'autostart', title: 'Otomatik başlatma', text: 'Windows açılınca tepside hazır.' },
+      { tag: 'better', art: 'uiRefresh', title: 'Yeni görünüm', text: 'Renkler, yazılar ve animasyonlar yenilendi.' },
+      { tag: 'better', art: 'imagesFolder', title: 'Düzenli resimler', text: 'Gelen resimler gönderenin klasörüne.' },
+      { tag: 'better', art: 'windowSize', title: 'Pencere boyutları', text: 'Küçük pencere ve tam ekranda taşma yok.' },
+      { tag: 'fix', art: 'msgQueue', title: 'Mesaj iletimi', text: 'Bağlantı koparsa mesaj kaybolmaz, sırayla gider.' },
+      { tag: 'fix', art: 'shield', title: 'Kişi doğrulama', text: 'Doğrulanmamış cihazlar listeye eklenmez.' },
     ],
   },
 ];
 const NOTES_SEEN_KEY = 'ff-notes-seen';
 
-function showReleaseNotes(version = RELEASE_NOTES[0].version) {
+function noteVisual(it) {
+  if (it.img) return `<img src="${esc(it.img)}" alt="" draggable="false" loading="lazy">`;
+  const art = NOTE_ART[it.art];
+  return art ? `<svg viewBox="0 0 160 90" aria-hidden="true">${art}</svg>` : '<span class="rn-noart">✨</span>';
+}
+
+const TOUR_SEEN_KEY = 'ff-tour-seen';
+
+function showReleaseNotes(version = RELEASE_NOTES[0].version, { auto = false } = {}) {
   const n = RELEASE_NOTES.find((x) => x.version === version) || RELEASE_NOTES[0];
+  const big = n.items.filter((it) => it.tag !== 'fix');
+  const fixes = n.items.filter((it) => it.tag === 'fix');
+  const counts = Object.keys(NOTE_TAGS).map((t) => [t, n.items.filter((it) => it.tag === t).length]).filter(([, c]) => c);
+  // Geliştirme kutusundan gelip bu sürümde yapılan istekler (yayıncı "yapıldı · vX" dedi).
+  const fromYou = (state.feedback || []).filter((f) => f.status === 'done' && f.statusVersion === n.version)
+    .sort((a, b) => (b.voters?.length || 0) - (a.voters?.length || 0));
+  const spots = n.items.filter((it) => it.spot);
+  const card = (it, i) => `
+    <figure class="rn-card t-${esc(it.tag)} ${i === 0 ? 'hero' : ''}" style="--d:${i * 60}ms">
+      <div class="rn-art">${noteVisual(it)}</div>
+      <figcaption>
+        <span class="rn-tag">${esc(NOTE_TAGS[it.tag]?.label || '')}</span>
+        <b>${esc(it.title)}</b>
+        <span>${esc(it.text)}</span>
+        ${it.spot ? `<button class="rn-where" data-spot="${n.items.indexOf(it)}">📍 Nerede?</button>` : ''}
+      </figcaption>
+    </figure>`;
   const m = openModal('notes', `
-    <div class="modal-icon">${ic.check}</div>
-    <h3>FastFiles ${esc(n.version)} sürüm notları</h3>
-    <p class="lead">${esc(n.date)} · Bu sürümde yapılan değişiklikler aşağıda özetlenmiştir.</p>
-    <div class="notes">${n.sections.map(([title, items]) => `
-      <section class="notes-sec">
-        <h4>${esc(title)}</h4>
-        <ul>${items.map(([head, text]) => `<li><b>${esc(head)}.</b> ${esc(text)}</li>`).join('')}</ul>
-      </section>`).join('')}
+    <div class="rn-top">
+      <div>
+        <span class="rn-ver">v${esc(n.version)}</span>
+        <h3>Neler yeni?</h3>
+        <p class="lead">${esc(n.date)}</p>
+      </div>
+      <div class="rn-counts">${counts.map(([t, c]) => `<span class="rn-count t-${t}"><b>${c}</b> ${esc(NOTE_TAGS[t].plural)}</span>`).join('')}</div>
     </div>
-    <div class="foot"><button class="btn" data-close>Anladım</button></div>`);
-  m.querySelector('[data-close]').onclick = closeModal;
-  try { localStorage.setItem(NOTES_SEEN_KEY, n.version); } catch { /* önemli değil */ }
+    <div class="rn">
+      <div class="rn-grid">${big.map(card).join('')}</div>
+      ${fixes.length ? `
+        <div class="rn-fixes">
+          ${fixes.map((it) => `
+            <div class="rn-fix">
+              <div class="rn-fix-art">${noteVisual(it)}</div>
+              <div><b>${esc(it.title)}</b><span>${esc(it.text)}</span></div>
+            </div>`).join('')}
+        </div>` : ''}
+      ${fromYou.length ? `
+        <div class="rn-you">
+          <div class="rn-you-head">💬 Sizden gelenler <span class="muted">· geliştirme kutusundaki ${fromYou.length} istek bu sürümde yapıldı</span></div>
+          <div class="rn-you-list">${fromYou.slice(0, 8).map((f) => `
+            <div class="rn-you-item">
+              <span class="avatar xs" style="background:${grad(f.author)}">${face(f.author, f.authorName)}</span>
+              <span class="rn-you-text"><b>${esc(f.mine ? 'Siz' : f.authorName)}</b> ${esc(f.text.replace(/\s+/g, ' ').slice(0, 110))}</span>
+              ${f.voters?.length ? `<span class="rn-you-votes">👍 ${f.voters.length}</span>` : ''}
+            </div>`).join('')}</div>
+        </div>` : ''}
+    </div>
+    <div class="foot">
+      ${RELEASE_NOTES.length > 1 ? `<div class="rn-older">${RELEASE_NOTES.map((x) =>
+        `<button class="${x.version === n.version ? 'on' : ''}" data-ver="${esc(x.version)}">v${esc(x.version)}</button>`).join('')}</div>` : ''}
+      <span class="spacer"></span>
+      ${spots.length ? '<button class="btn ghost" data-tour>📍 Ekranda göster</button>' : ''}
+      <button class="btn" data-close>Harika</button>
+    </div>`);
+  m.querySelector('[data-close]').onclick = () => {
+    closeModal();
+    // Otomatik açılan notlardan sonra yeni düğmeler bir kez ekranda gösterilir.
+    let toured = null;
+    try { toured = localStorage.getItem(TOUR_SEEN_KEY); } catch { /* yok say */ }
+    if (auto && spots.length && toured !== n.version) startTour(spots, n.version);
+  };
+  m.querySelector('[data-tour]')?.addEventListener('click', () => { closeModal(); startTour(spots, n.version); });
+  m.querySelector('.rn-grid').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-spot]');
+    if (!b) return;
+    closeModal();
+    startTour([n.items[Number(b.dataset.spot)]], null);
+  });
+  m.querySelector('.rn-older')?.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-ver]');
+    if (b && b.dataset.ver !== n.version) showReleaseNotes(b.dataset.ver);
+  });
+  if (version === RELEASE_NOTES[0].version) try { localStorage.setItem(NOTES_SEEN_KEY, n.version); } catch { /* önemli değil */ }
+}
+
+// ───────────── Ekran turu: yeni düğmeleri sırayla vurgular ─────────────
+// Notlardaki maddenin `spot: { el, tab?, text }` alanı: `el` vurgulanacak öğe, `tab` önce açılacak
+// yan panel sekmesi. Görünmeyen öğeler atlanır. Esc ya da boş alana tıklama turu bitirir.
+
+let tour = null;
+
+function startTour(items, version) {
+  endTour();
+  const steps = items.filter((it) => it.spot);
+  if (!steps.length) return;
+  if (version) try { localStorage.setItem(TOUR_SEEN_KEY, version); } catch { /* yok say */ }
+  const layer = document.createElement('div');
+  layer.className = 'spot-layer';
+  layer.innerHTML = '<div class="spot-hole"></div><div class="spot-tip" role="dialog" aria-live="polite"></div>';
+  document.body.appendChild(layer);
+  tour = { steps, i: -1, layer, onKey: null, onResize: null };
+  tour.onKey = (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); endTour(); }
+    if (e.key === 'Enter' || e.key === 'ArrowRight') { e.preventDefault(); tourStep(1); }
+    if (e.key === 'ArrowLeft') { e.preventDefault(); tourStep(-1); }
+  };
+  tour.onResize = () => tourPlace();
+  document.addEventListener('keydown', tour.onKey, true);
+  window.addEventListener('resize', tour.onResize);
+  layer.addEventListener('click', (e) => {
+    if (e.target.closest('[data-tour-next]')) return tourStep(1);
+    if (e.target.closest('[data-tour-prev]')) return tourStep(-1);
+    if (e.target.closest('[data-tour-end]') || !e.target.closest('.spot-tip')) endTour();
+  });
+  tourStep(1);
+}
+
+function endTour() {
+  if (!tour) return;
+  document.removeEventListener('keydown', tour.onKey, true);
+  window.removeEventListener('resize', tour.onResize);
+  tour.layer.remove();
+  tour = null;
+}
+
+function tourTarget(step) {
+  const el = document.querySelector(step.spot.el);
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  return r.width && r.height ? el : null;
+}
+
+/** dir yönünde, görünür öğesi olan bir sonraki adıma geçer; kalmadıysa turu bitirir. */
+function tourStep(dir) {
+  if (!tour) return;
+  let i = tour.i;
+  for (;;) {
+    i += dir;
+    if (i < 0 || i >= tour.steps.length) { if (dir > 0) endTour(); return; }
+    const s = tour.steps[i];
+    if (s.spot.tab) {
+      if (chatOpen()) closeChat();
+      setTab(s.spot.tab);
+    }
+    if (tourTarget(s)) break;
+  }
+  tour.i = i;
+  const s = tour.steps[i];
+  const total = tour.steps.length;
+  tour.layer.querySelector('.spot-tip').innerHTML = `
+    <div class="spot-tip-art">${noteVisual(s)}</div>
+    <div class="spot-tip-body">
+      <span class="rn-tag">${esc(NOTE_TAGS[s.tag]?.label || 'Yeni')}${total > 1 ? ` · ${i + 1}/${total}` : ''}</span>
+      <b>${esc(s.title)}</b>
+      <p>${esc(s.spot.text || s.text)}</p>
+      <div class="spot-tip-foot">
+        ${total > 1 ? '<button class="btn ghost small" data-tour-end>Geç</button>' : ''}
+        <span class="spacer"></span>
+        ${i > 0 ? '<button class="btn ghost small" data-tour-prev>Geri</button>' : ''}
+        <button class="btn small" data-tour-next autofocus>${i < total - 1 ? 'Sonraki' : 'Tamam'}</button>
+      </div>
+    </div>`;
+  tourPlace();
+  tour.layer.querySelector('[data-tour-next]')?.focus();
+}
+
+function tourPlace() {
+  if (!tour || tour.i < 0) return;
+  const el = tourTarget(tour.steps[tour.i]);
+  if (!el) return endTour();
+  const r = el.getBoundingClientRect();
+  const pad = 6;
+  const hole = tour.layer.querySelector('.spot-hole');
+  Object.assign(hole.style, { left: `${r.left - pad}px`, top: `${r.top - pad}px`, width: `${r.width + pad * 2}px`, height: `${r.height + pad * 2}px` });
+  const tip = tour.layer.querySelector('.spot-tip');
+  const tw = tip.offsetWidth;
+  const th = tip.offsetHeight;
+  const below = r.bottom + pad + 12 + th < window.innerHeight;
+  const top = below ? r.bottom + pad + 12 : Math.max(10, r.top - pad - 12 - th);
+  const left = Math.max(10, Math.min(window.innerWidth - tw - 10, r.left + r.width / 2 - tw / 2));
+  Object.assign(tip.style, { left: `${left}px`, top: `${top}px` });
+  tip.classList.toggle('above', !below);
+  tip.style.setProperty('--arrow-x', `${Math.max(16, Math.min(tw - 16, r.left + r.width / 2 - left))}px`);
 }
 
 /** Güncellemeden sonraki ilk açılışta notları bir kez gösterir (yeni kurulumda göstermez). */
@@ -8245,7 +9173,96 @@ function maybeShowReleaseNotes() {
   }
   // Başka bir pencere (gelen dosya, kilit) açıksa sonra dene.
   if (modalKind || lockVisible()) return setTimeout(maybeShowReleaseNotes, 4000);
-  showReleaseNotes(latest);
+  showReleaseNotes(latest, { auto: true });
+}
+
+// ───────────── FastFiles özetin (haftalık / yıllık) ─────────────
+// Her hafta başında (pazartesi ve sonrasındaki ilk açılış) geçen haftanın özeti bir kez gösterilir;
+// Ayarlar → "Özetim" ile kapatılabilir. Aralıkta (ve ocağın ilk iki haftasında, geçen yıl için)
+// yıllık özet bir kez gösterilir. Özet yalnızca bu bilgisayarda hesaplanır.
+
+const RECAP_WEEK_KEY = 'ff-recap-week';
+const RECAP_YEAR_KEY = 'ff-recap-year';
+const RECAP_WEEKLY_KEY = 'ff-recap-weekly';
+const MONTHS_TR = ['Ocak', 'Şubat', 'Mart', 'Nisan', 'Mayıs', 'Haziran', 'Temmuz', 'Ağustos', 'Eylül', 'Ekim', 'Kasım', 'Aralık'];
+let recapMod = null;
+
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* yok say */ } };
+const weeklyRecapOn = () => lsGet(RECAP_WEEKLY_KEY) !== 'off';
+
+// Ekran kenarı bırakma alanı (ayar bu bilgisayarda; pencereyi Rust açar, bkz. lib.rs dock_set).
+const DOCK_ON_KEY = 'ff-dock';
+const DOCK_SIDE_KEY = 'ff-dock-side';
+const dockPrefs = () => ({ enabled: lsGet(DOCK_ON_KEY) !== 'off', side: lsGet(DOCK_SIDE_KEY) === 'right' ? 'right' : 'left' });
+function applyDock() {
+  const p = dockPrefs();
+  api.invoke('dock_set', { enabled: p.enabled, side: p.side }).catch(() => {});
+}
+
+/** Bu haftanın pazartesisi 00:00 (yerel). */
+function weekStart(d = new Date()) {
+  const x = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  x.setDate(x.getDate() - ((x.getDay() + 6) % 7));
+  return x;
+}
+const dayKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+function recapRange(kind, year) {
+  if (kind === 'week') {
+    const to = weekStart();
+    const from = new Date(to);
+    from.setDate(from.getDate() - 7);
+    const last = new Date(to.getTime() - 1);
+    const label = from.getMonth() === last.getMonth()
+      ? `${from.getDate()}–${last.getDate()} ${MONTHS_TR[last.getMonth()]}`
+      : `${from.getDate()} ${MONTHS_TR[from.getMonth()]} – ${last.getDate()} ${MONTHS_TR[last.getMonth()]}`;
+    return { from: from.getTime(), to: to.getTime(), label };
+  }
+  const y = year ?? new Date().getFullYear();
+  const from = new Date(y, 0, 1).getTime();
+  const to = Math.min(Date.now(), new Date(y + 1, 0, 1).getTime());
+  return { from, to, label: String(y) };
+}
+
+const recapActive = (d) => d && (d.transfers > 0 || d.messagesSent > 0);
+
+async function fetchRecap(kind, year) {
+  const r = recapRange(kind, year);
+  const data = await api.invoke('recap', { from: r.from, to: r.to, tz: -new Date().getTimezoneOffset() });
+  return { data, range: r };
+}
+
+async function openRecapKind(kind, { year, auto = false } = {}) {
+  try {
+    const [{ data, range }, mod] = await Promise.all([fetchRecap(kind, year), recapMod ||= import('./recap.js')]);
+    if (auto && !recapActive(data)) return false;
+    if (modalKind) closeModal();
+    mod.openRecap(data, { kind, range: range.label, esc, grad, face, myName: state.device?.name || state.settings?.deviceName || '' });
+    return true;
+  } catch (e) {
+    if (!auto) toast(`Özet hazırlanamadı: ${e}`, { type: 'error' });
+    return false;
+  }
+}
+
+/** Açılışta: gerekiyorsa yıllık ya da haftalık özeti bir kez gösterir. */
+async function maybeShowRecap() {
+  if (!state.settings?.onboarded) return;
+  if (modalKind || lockVisible() || tour || document.querySelector('.wr')) return setTimeout(maybeShowRecap, 5000);
+  const now = new Date();
+  const week = dayKey(weekStart(now));
+  // Yıllık: aralıkta bu yıl, ocağın ilk iki haftasında geçen yıl.
+  const year = now.getMonth() === 11 ? now.getFullYear() : now.getMonth() === 0 && now.getDate() <= 14 ? now.getFullYear() - 1 : null;
+  if (year != null && lsGet(RECAP_YEAR_KEY) !== String(year)) {
+    lsSet(RECAP_YEAR_KEY, String(year));
+    // Aynı gün iki özet üst üste gelmesin: bu haftanınki de görülmüş sayılır.
+    lsSet(RECAP_WEEK_KEY, week);
+    if (await openRecapKind('year', { year, auto: true })) return;
+  }
+  if (!weeklyRecapOn() || lsGet(RECAP_WEEK_KEY) === week) return;
+  lsSet(RECAP_WEEK_KEY, week);
+  openRecapKind('week', { auto: true });
 }
 
 async function init() {
@@ -8269,6 +9286,8 @@ async function init() {
   renderConvs();
   setTransfers(snap.transfers);
   setTimeout(maybeShowReleaseNotes, 1200);
+  setTimeout(maybeShowRecap, 2600);
+  applyDock();
 
   api.listen('peers', (e) => {
     state.peers = e.payload;
@@ -8288,6 +9307,9 @@ async function init() {
   });
   api.listen('shares', (e) => onShares(e.payload));
   api.listen('polls', (e) => onPolls(e.payload));
+  api.listen('feedback', (e) => onFeedback(e.payload));
+  api.listen('feedback-done', (e) => onFeedbackDone(e.payload));
+  api.invoke('feedback_list').then(onFeedback).catch(() => {});
   api.listen('games', (e) => onGames(e.payload));
   api.listen('arena', (e) => arenaState.game?.handle(e.payload));
   loadArenaInfo().catch(() => {});
@@ -8306,6 +9328,8 @@ async function init() {
   api.listen('typing', (e) => onTyping(e.payload));
   api.listen('my-status', (e) => { state.myStatus = e.payload.status; renderMyStatus(); officeSyncPeople(); });
   api.listen('nudge', (e) => onNudge(e.payload));
+  api.listen('seat-request', (e) => onSeatRequest(e.payload));
+  api.listen('seat-reply', (e) => onSeatReply(e.payload));
   api.listen('effect', (e) => onEffect(e.payload));
   api.listen('poll-new', (e) => onPollNew(e.payload));
   api.listen('chat-remove', (e) => onChatRemove(e.payload));
@@ -8991,6 +10015,104 @@ function createPreviewApi() {
         return s;
       }
       if (cmd === 'set_avatar') return null;
+      if (cmd === 'feedback_meta') return { publisher: location.hash.includes('admin'), system: 'Windows · x86_64' };
+      if (cmd.startsWith('feedback_')) {
+        snap.feedback ||= [
+          { id: 'fb1', author: fp2, authorName: 'Elif (Tasarım)', kind: 'idea', text: 'Sohbette önemli mesajları sabitleyebilsek çok iyi olur; toplantı linkleri hep kayboluyor.', createdAt: now - 50 * 60e3, appVersion: '1.13.1', mine: false, delivered: 0, voters: [fp1, fpM, me], myVote: true, status: 'done', statusVersion: '1.14.0' },
+          { id: 'fb2', author: fp1, authorName: 'Ahmet', kind: 'bug', text: 'Büyük klasör gönderirken ilerleme çubuğu %99\'da birkaç saniye takılı kalıyor, sonra bitiyor.', createdAt: now - 5 * 3600e3, appVersion: '1.13.1', system: 'Windows · x86_64', mine: false, delivered: 0, voters: [fp2], myVote: false, status: 'doing', statusVersion: '' },
+          { id: 'fb3', author: me, authorName: 'Nur', kind: 'idea', text: 'Sanal ofiste toplantı odası rezervasyonu olsun.', createdAt: now - 2 * 86400e3, appVersion: '1.13.0', mine: true, delivered: 4, voters: [fp1, fp2], myVote: false, status: 'planned', statusVersion: '' },
+        ];
+        const later = (ms = 30) => setTimeout(() => emit('feedback', structuredClone(snap.feedback)), ms);
+        const find = () => { const f = snap.feedback.find((x) => x.id === args.id); if (!f) throw 'Kayıt bulunamadı'; return f; };
+        if (cmd === 'feedback_create') {
+          const f = { id: `fb${Date.now()}`, author: me, authorName: 'Nur', kind: args.kind, text: args.text.trim(), createdAt: Date.now(), appVersion: '1.14.0',
+            system: args.includeSystem ? 'Windows · x86_64' : undefined, mine: true, delivered: 0, voters: [], myVote: false, status: '', statusVersion: '' };
+          snap.feedback.unshift(f);
+          setTimeout(() => { f.delivered = 3; emit('feedback', structuredClone(snap.feedback)); }, 1500);
+          return structuredClone(f);
+        }
+        if (cmd === 'feedback_delete') {
+          snap.feedback = snap.feedback.filter((x) => x.id !== args.id);
+          later();
+          return null;
+        }
+        if (cmd === 'feedback_vote') {
+          const f = find();
+          if (f.mine) throw 'Kendi önerinize oy veremezsiniz';
+          f.voters = f.voters.filter((v) => v !== me);
+          if (args.on) f.voters.push(me);
+          f.myVote = !!args.on;
+          later();
+          return null;
+        }
+        if (cmd === 'feedback_set_status') {
+          if (!location.hash.includes('admin')) throw 'Yalnızca yayıncı durum verebilir';
+          const f = find();
+          Object.assign(f, { status: args.status, statusVersion: args.status === 'done' ? (args.version || '') : '' });
+          later();
+          return null;
+        }
+        return structuredClone(snap.feedback);
+      }
+      if (cmd === 'recap') {
+        // Önizleme: haftalık ya da yıllık örnek özet (#bos ile boş özet).
+        const week = args.to - args.from < 20 * 86400e3;
+        const k = week ? 1 / 40 : 1;
+        if (location.hash.includes('bos')) {
+          return { from: args.from, to: args.to, sentBytes: 0, recvBytes: 0, sentFiles: 0, recvFiles: 0, transfers: 0, biggest: null, fastest: null, people: [], peopleCount: 0, topGroup: null,
+            hours: Array(24).fill(0), weekdays: Array(7).fill(0), activeDays: 0, streak: 0, messagesSent: 0, messagesRecv: 0, emojis: [], prevBytes: 0, prevMessages: 0, prevTransfers: 0 };
+        }
+        const hours = [0, 0, 0, 0, 0, 0, 1, 4, 18, 42, 61, 55, 30, 38, 66, 92, 74, 51, 22, 9, 6, 3, 1, 0].map((v) => Math.round(v * (week ? 0.3 : 6)));
+        return {
+          from: args.from, to: args.to,
+          sentBytes: 214.6e9 * k, recvBytes: 128.2e9 * k, sentFiles: Math.round(18340 * k), recvFiles: Math.round(9120 * k), transfers: Math.round(1284 * k),
+          biggest: { at: now, out: true, bytes: 38.4e9, files: 412, peer: fp2, name: 'Elif (Tasarım)', speed: 104e6, title: 'Çekim_RAW' },
+          fastest: { at: now, out: false, bytes: 6.2e9, files: 1, peer: fp1, name: 'Ahmet', speed: 112.4 * 1048576, title: 'final_cut.mp4' },
+          people: [
+            { fp: fp2, name: 'Elif (Tasarım)', bytes: 96e9 * k, transfers: Math.round(412 * k) || 3, messages: Math.round(1830 * k) || 12 },
+            { fp: fp1, name: 'Ahmet', bytes: 71e9 * k, transfers: Math.round(305 * k) || 2, messages: Math.round(940 * k) || 8 },
+            { fp: fpM, name: 'Mehmet (İzinde)', bytes: 22e9 * k, transfers: Math.round(120 * k) || 1, messages: Math.round(410 * k) || 3 },
+            { fp: 'ee' + fp.slice(2), name: 'Render-Sunucu', bytes: 80e9 * k, transfers: Math.round(96 * k) || 1, messages: 0 },
+            { fp: 'ff' + fp.slice(2), name: 'Hakan', bytes: 4e9 * k, transfers: Math.round(40 * k) || 1, messages: Math.round(120 * k) || 1 },
+          ],
+          peopleCount: week ? 6 : 14,
+          topGroup: { key: gkey, name: 'Proje Ekibi', messages: Math.round(2210 * k) || 9 },
+          hours, weekdays: week ? [12, 19, 9, 14, 21, 2, 0] : [880, 1140, 960, 1010, 990, 80, 30],
+          activeDays: week ? 5 : 231, streak: week ? 5 : 19,
+          messagesSent: Math.round(4870 * k), messagesRecv: Math.round(6120 * k),
+          emojis: [['😂', Math.round(312 * k) || 4], ['👍', Math.round(280 * k) || 3], ['🔥', Math.round(141 * k) || 2], ['🙏', 90], ['🚀', 61]],
+          prevBytes: 6.1e9, prevMessages: 98, prevTransfers: 24,
+        };
+      }
+      if (cmd === 'chat_pin') {
+        const m = (history[args.key] || []).find((x) => x.id === args.id);
+        if (!m || m.system || m.deleted) throw 'Bu mesaj sabitlenemez';
+        if (args.on && !m.pinned && history[args.key].filter((x) => x.pinned).length >= 10) throw 'En fazla 10 mesaj sabitlenebilir';
+        Object.assign(m, args.on ? { pinned: true, pinnedBy: 'Nur' } : { pinned: false, pinnedBy: undefined });
+        const conv = snap.conversations.find((c) => c.fingerprint === args.key);
+        setTimeout(() => emit('chat', { fingerprint: args.key, name: conv?.name || '', unread: 0, incoming: false, message: structuredClone(m) }), 20);
+        return structuredClone(m);
+      }
+      if (cmd === 'chat_search') {
+        const q = (args.query || '').trim().toLocaleLowerCase('tr');
+        if (q.length < 2) return [];
+        const nameOf = (key) => snap.conversations.find((c) => c.fingerprint === key)?.name
+          || (key === gkey ? group.name : 'Sohbet');
+        const hits = [];
+        for (const [key, list] of Object.entries(history)) {
+          for (const m of list) {
+            if (m.system || m.deleted) continue;
+            const text = m.file ? m.file.title : (m.text || '');
+            const at = text.toLocaleLowerCase('tr').indexOf(q);
+            if (at < 0) continue;
+            const from = Math.max(0, at - 30);
+            const to = at + q.length + 60;
+            const snippet = (from ? '…' : '') + text.slice(from, to).replace(/\s+/g, ' ') + (to < text.length ? '…' : '');
+            hits.push({ key, name: nameOf(key), group: key.startsWith('g:'), id: m.id, snippet, at: m.at, outgoing: !!m.outgoing, senderName: m.senderName, file: !!m.file });
+          }
+        }
+        return hits.sort((a, b) => b.at - a.at).slice(0, 80);
+      }
       if (cmd === 'poll_vote') {
         const p = snap.polls.find((x) => x.id === args.id);
         p.ballots = p.ballots.filter((b) => b.fingerprint !== me).concat([{ fingerprint: me, option: args.option }]);
@@ -9056,7 +10178,17 @@ function createPreviewApi() {
         setTimeout(() => emit('games', structuredClone(snap.games)), 40);
         return null;
       }
-      if (cmd === 'send_paths') return args.peerIds;
+      if (cmd === 'send_paths') {
+        // Önizleme: her kişiye giden aktarım ~2,5 sn'de ilerleyip "teslim edildi" olur.
+        for (const pid of args.peerIds || []) {
+          const peer = snap.peers.find((p) => p.id === pid);
+          const title = String(args.paths?.[0] || 'dosya.pdf').split(/[\\/]/).pop();
+          const t = { id: `sim${Math.random().toString(36).slice(2)}`, direction: 'send', peerId: pid, peerName: peer?.name || 'Kişi', title, fileCount: 1, total: 48e6, done: 0, speed: 0, status: 'active', createdAt: Date.now() };
+          [0.25, 0.6, 0.9].forEach((f, k) => setTimeout(() => emit('transfer', { ...t, done: t.total * f, speed: 92e6 }), 400 + k * 700));
+          setTimeout(() => emit('transfer', { ...t, done: t.total, status: 'done', finishedAt: Date.now() }), 2600);
+        }
+        return args.peerIds;
+      }
       if (cmd === 'chat_send') {
         const peer = snap.peers.find((p) => p.id === args.peerId);
         const msg = { id: `m${Date.now()}`, outgoing: true, text: args.text.trim(), at: Date.now(), status: 'sending' };
@@ -9130,6 +10262,13 @@ function createPreviewApi() {
         return structuredClone(m);
       }
       if (cmd === 'chat_nudge') return null;
+      if (cmd === 'seat_request') {
+        // Önizleme: istek gönderilince karşı taraf 1,5 sn sonra rastgele kabul/ret eder.
+        const name = snap.peers.find((p) => p.fingerprint === args.fingerprint)?.name || 'Kişi';
+        setTimeout(() => emit('seat-reply', { fingerprint: args.fingerprint, name, seat: args.seat, ok: Math.random() > 0.3 }), 1500);
+        return null;
+      }
+      if (cmd === 'seat_reply') return null;
       if (cmd === 'chat_effect' || cmd === 'set_fun_mode') return null;
       if (cmd === 'chat_queue_files') {
         const name = args.paths[0].split(/[\\/]/).pop();
@@ -9208,7 +10347,7 @@ function createPreviewApi() {
         const blob = await new Promise((r) => c.toBlob(r, 'image/png'));
         return blob.arrayBuffer();
       }
-      if (['screen_clip_cancel', 'screen_watch_stop', 'screen_dismiss', 'phone_stop', 'show_window'].includes(cmd)) return null;
+      if (['screen_clip_cancel', 'screen_watch_stop', 'screen_ink', 'dock_set', 'screen_dismiss', 'phone_stop', 'show_window'].includes(cmd)) return null;
       if (cmd === 'update_settings') {
         if ('seat' in args) snap.settings.seat = args.seat;
         if ('workAvatar' in args) snap.settings.workAvatar = args.workAvatar;
@@ -9219,7 +10358,8 @@ function createPreviewApi() {
     listen: async (ev, cb) => { (listeners[ev] ||= []).push(cb); },
     invokeRaw: async (cmd, body, headers) => { console.log('[önizleme]', cmd, body.length, 'bayt', headers); return null; },
     onDragDrop: () => {},
-    pick: async () => null,
+    // Önizleme: dosya seçici örnek bir yol döndürür (gönderim animasyonları denenebilsin).
+    pick: async (o) => (o?.directory ? ['C:\\Projeler\\Marka Kiti'] : ['C:\\Projeler\\sunum.pdf']),
   };
 }
 
@@ -9229,6 +10369,7 @@ function previewScreen(session) {
   c.width = 1280; c.height = 720;
   const x = c.getContext('2d');
   $('#sv-info').textContent = '1280 × 720';
+  inkEnable(true);
   const tick = async () => {
     if (screenState.watching?.session !== session) return;
     const t = Date.now() / 1000;
